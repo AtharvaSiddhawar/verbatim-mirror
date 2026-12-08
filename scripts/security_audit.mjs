@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Automated Security & Vulnerability Scanner for verbatim-mirror.
+ * Peak Automated Security & Vulnerability Scanner for verbatim-mirror.
  * Scans backend, mirrored frontend, app bundles, configs, and npm dependencies.
  * Outputs a severity-ranked Vulnerability Report and stops at the mandatory Permission Gate.
  */
@@ -33,7 +33,7 @@ function parseArgs(argv) {
 function walkFiles(root, exts) {
   const out = [];
   if (!root || !fs.existsSync(root)) return out;
-  const skip = new Set(['node_modules', '.git', 'data', 'shots', 'shots_v2', 'verify_artifacts']);
+  const skip = new Set(['node_modules', '.git', 'data', 'shots', 'shots_v2', 'verify_artifacts', '.mirror-diffs']);
   function walk(dir) {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (skip.has(e.name)) continue;
@@ -46,12 +46,24 @@ function walkFiles(root, exts) {
   return out;
 }
 
+function shannonEntropy(str) {
+  const counts = {};
+  for (const ch of str) counts[ch] = (counts[ch] || 0) + 1;
+  let ent = 0;
+  for (const c of Object.values(counts)) {
+    const p = c / str.length;
+    ent -= p * Math.log2(p);
+  }
+  return ent;
+}
+
 function scanFileChecks(filePath, relPath, scope, findings) {
   const txt = fs.readFileSync(filePath, 'utf8');
   const isCode = /\.(mjs|cjs|js|ts|py)$/i.test(filePath);
   const isAdminUi = /admin/i.test(relPath) && /\.(html|js|mjs)$/i.test(filePath);
+  const isServerCode = isCode && scope === 'backend' && !isAdminUi && /\b(?:express|createServer|requireAdmin|app\.listen|adminApp\.listen)\b/.test(txt);
 
-  // 1. SQL Injection (interpolated SQL strings in prepare/exec/query)
+  // 1. SQL Injection
   if (isCode) {
     const sqliRe = /\.(?:prepare|exec|query)\(\s*`[^`]*\$\{(?!where|clauses|meta\.table)[^}]+\}[^`]*`/gi;
     if (sqliRe.test(txt) || /\.(?:prepare|exec|query)\([^)]*\+\s*(?:req\.|body\.|params\.|query\.)/i.test(txt)) {
@@ -65,15 +77,15 @@ function scanFileChecks(filePath, relPath, scope, findings) {
     }
   }
 
-  // 2. Command Injection / Dynamic Eval
+  // 2. Command / Code Injection
   if (isCode) {
-    if (/\b(?:eval|new\s+Function)\s*\(/.test(txt) || /\bexec(?:Sync)?\s*\(\s*`[^`]*\$\{/.test(txt)) {
+    if (/\b(?:eval|new\s+Function)\s*\(/.test(txt) || /\bexec(?:Sync)?\s*\(\s*`[^`]*\$\{/.test(txt) || /\bexec(?:Sync)?\s*\([^)]*(?:req\.|body\.|query\.|params\.)/.test(txt)) {
       findings.push({
         severity: 'CRITICAL',
         category: 'Command / Code Injection',
         location: relPath,
-        risk: 'Dynamic code evaluation or interpolated shell command execution detected.',
-        fix: 'Remove eval()/new Function() and replace interpolated shell calls with execFile/spawn argument arrays.'
+        risk: 'Dynamic code evaluation or user-controlled shell command execution detected.',
+        fix: 'Remove eval()/new Function() and use execFile/spawn with static binaries and argument arrays.'
       });
     }
   }
@@ -85,7 +97,7 @@ function scanFileChecks(filePath, relPath, scope, findings) {
       category: 'Stored / DOM XSS',
       location: relPath,
       risk: 'Admin/local UI renders HTML via innerHTML/document.write, risking script execution from stored form payloads.',
-      fix: 'Render all user-supplied fields using document.createElement() + .textContent and enforce script-src \'self\' CSP.'
+      fix: "Render all user-supplied fields using document.createElement() + .textContent and enforce script-src 'self' CSP."
     });
   }
 
@@ -96,12 +108,37 @@ function scanFileChecks(filePath, relPath, scope, findings) {
       category: 'CSV Formula Injection',
       location: relPath,
       risk: 'CSV export lacks formula-prefix neutralization (=, +, -, @, tab, CR).',
-      fix: 'Prefix cells starting with =, +, -, @, tab, or CR with a single quote (\').'
+      fix: "Prefix cells starting with =, +, -, @, tab, or CR with a single quote (')."
     });
   }
 
-  // 5. Auth, Timing Attack, Hardcoded Fallback, Admin Port Binding, CORS, Body Limits, Rate Limits (server-side code only)
-  const isServerCode = isCode && scope === 'backend' && !isAdminUi && /\b(?:express|createServer|requireAdmin|app\.listen|adminApp\.listen)\b/.test(txt);
+  // 5. SSRF (user-controlled URLs passed to fetch/http/axios)
+  if (isCode && /\b(?:fetch|axios(?:\.(?:get|post))?|http\.get|https\.get)\s*\(\s*(?:req\.(?:body|query|params)|`[^`]*\$\{req\.)/i.test(txt)) {
+    findings.push({
+      severity: 'HIGH',
+      category: 'Server-Side Request Forgery (SSRF)',
+      location: relPath,
+      risk: 'User-controlled request parameter passed directly to outbound HTTP client.',
+      fix: 'Validate target URL against an explicit host/scheme allowlist and block private/loopback IP ranges.'
+    });
+  }
+
+  // 6. Prototype Pollution
+  if (isCode && (
+    /\bObject\.assign\s*\([^,]+,\s*req\.(?:body|query|params)\b/.test(txt) ||
+    /\b(?:merge|deepMerge|extend)\s*\([^,]+,\s*req\.body\b/.test(txt) ||
+    /\[(?:key|k|prop)\]\s*=\s*(?:val|value|src\[)/.test(txt) && !/__proto__|constructor|Object\.hasOwn/.test(txt)
+  )) {
+    findings.push({
+      severity: 'HIGH',
+      category: 'Prototype Pollution',
+      location: relPath,
+      risk: 'Unchecked object merge or dynamic property assignment from request input can pollute Object.prototype.',
+      fix: 'Whitelist explicit fields or reject __proto__, constructor, and prototype keys.'
+    });
+  }
+
+  // 7. Server Auth, Rate Limits, Admin Bind, CORS, Body Limits, Cookies, Open Redirect, Path Traversal
   if (isServerCode) {
     if (/x-admin-key/i.test(txt) && /ADMIN_KEY/.test(txt)) {
       if (!/timingSafeEqual/.test(txt)) {
@@ -159,13 +196,23 @@ function scanFileChecks(filePath, relPath, scope, findings) {
         fix: 'Apply express-rate-limit to /api/admin/ and form submission routes.'
       });
     }
-    if (/req\.get\(\s*['"]host['"]\s*\)/i.test(txt) && /Location/i.test(txt) && !/127\\\.0\\\.0\\\.1|localhost/.test(txt)) {
+    if (/res\.cookie\s*\(/i.test(txt) && (!/httpOnly\s*:\s*true/i.test(txt) || !/sameSite/i.test(txt))) {
+      findings.push({
+        severity: 'MEDIUM',
+        category: 'Insecure Cookie Flags',
+        location: relPath,
+        risk: 'Cookie set without httpOnly: true and sameSite attributes.',
+        fix: "Set { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' } on cookies."
+      });
+    }
+    if ((/req\.get\(\s*['"]host['"]\s*\)/i.test(txt) && /Location/i.test(txt) && !/127\\\.0\\\.0\\\.1|localhost/.test(txt)) ||
+        /res\.redirect\s*\(\s*req\.(?:query|body|params)\./i.test(txt)) {
       findings.push({
         severity: 'HIGH',
         category: 'Open Redirect / Host Header Injection',
         location: relPath,
-        risk: '301/302 Location header reflects unvalidated req.get("host") or unvalidated path.',
-        fix: 'Allowlist Host header (localhost/127.0.0.1) and reject // or backslash paths.'
+        risk: 'Redirect Location reflects unvalidated request host or user parameter.',
+        fix: 'Allowlist Host header (localhost/127.0.0.1) and reject //, backslash, or off-origin redirects.'
       });
     }
     if (/path\.join\([^)]*\)/.test(txt) && !/startsWith\([^)]*path\.sep\)/.test(txt) && /mirror|static|FRONTEND_DIR/i.test(txt)) {
@@ -173,18 +220,19 @@ function scanFileChecks(filePath, relPath, scope, findings) {
         severity: 'HIGH',
         category: 'Path Traversal Risk',
         location: relPath,
-        risk: 'Path resolution lacks strict path.sep boundary containment or null-byte/.. filtering.',
-        fix: 'Reject .. segments, null bytes, and backslashes, and verify resolvedPath.startsWith(root + path.sep).'
+        risk: 'Path resolution lacks strict path.sep boundary containment or double-decode/null-byte filtering.',
+        fix: 'Reject .. segments, null bytes, and backslashes across multi-decoded paths, and verify path.sep containment.'
       });
     }
   }
 
-  // 6. Hardcoded Secrets / Private Keys in code/bundles
-  if (!/\.env\.example$/i.test(filePath)) {
+  // 8. Secret & High-Entropy Token Scanning (skip untracked .env itself, scan code/bundles/configs)
+  if (!/(?:^|\/)\.env(?:\.example)?$/i.test(relPath)) {
     const secretPatterns = [
       { name: 'Private Key Material', re: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
       { name: 'AWS Access Key', re: /\bAKIA[0-9A-Z]{16}\b/ },
-      { name: 'Hardcoded API Token', re: /\b(?:sk_live_|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})\b/ }
+      { name: 'Hardcoded API Token', re: /\b(?:sk_live_[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/ },
+      { name: 'JWT Token', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ }
     ];
     for (const sp of secretPatterns) {
       if (sp.re.test(txt)) {
@@ -197,9 +245,24 @@ function scanFileChecks(filePath, relPath, scope, findings) {
         });
       }
     }
+
+    // High-entropy literal assignment check (api_key/secret/token/password >= 20 chars & Shannon entropy >= 3.5)
+    for (const m of txt.matchAll(/(?:api_?key|secret_?key|auth_?token|password|access_?token)\s*[:=]\s*["']([A-Za-z0-9+/=_-]{20,})["']/gi)) {
+      const val = m[1];
+      if (!/example|placeholder|replace-with|change-me/i.test(val) && shannonEntropy(val) >= 3.5) {
+        findings.push({
+          severity: 'HIGH',
+          category: 'High-Entropy Hardcoded Secret',
+          location: relPath,
+          risk: 'High-entropy credential literal assigned directly in source/bundle.',
+          fix: 'Move secret into untracked .env and load via environment variable.'
+        });
+        break;
+      }
+    }
   }
 
-  // 7. App Manifest / Debug / Insecure Config Checks
+  // 9. App Manifest / Debug / Insecure Config Checks
   if (/AndroidManifest\.xml$/i.test(filePath)) {
     if (/android:debuggable\s*=\s*["']true["']/i.test(txt)) {
       findings.push({
@@ -275,7 +338,6 @@ function main() {
 
   runNpmAudit(backendRoot, findings);
 
-  // Check .gitignore coverage if .env exists
   if (fs.existsSync(path.join(backendRoot, '.env'))) {
     const giPath = path.resolve('.gitignore');
     const gi = fs.existsSync(giPath) ? fs.readFileSync(giPath, 'utf8') : '';

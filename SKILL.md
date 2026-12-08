@@ -3,93 +3,75 @@ name: verbatim-mirror
 description: >-
   Create a strict, 100% byte-for-byte local mirror of any website (static, SSR,
   MPA), web app (SPA, PWA), or app package (Electron, Tauri, Capacitor, APK,
-  or local bundle), verify 100% parity in an automated Playwright + pixelmatch /
-  SHA-256 comparison loop, and run a full vulnerability scan with a mandatory
-  user permission gate before applying security fixes.
+  or local bundle) using hybrid static + Playwright runtime interception,
+  verify 100% parity in an automated Playwright + pixelmatch / SHA-256 loop, and
+  run a full vulnerability scan with a mandatory user permission gate before
+  applying security fixes.
 ---
 
 # Verbatim Mirror
 
-Create a strict, byte-for-byte local mirror of any web or app target, verify 100% parity in an automated loop, and perform a full security vulnerability audit before asking the user for permission to apply fixes.
+Create a strict, byte-for-byte local mirror of any web or app target, verify 100% parity across HTTP, DOM, runtime assets, and visual pixels, and run a full vulnerability scan with a mandatory permission gate before fixing anything.
 
-## Strict Non-Invention Rule
+## Non-Negotiable Invariants
 
-- **Never** invent, redesign, or hand-code frontend HTML, CSS, JS, fonts, icons, images, or app resources.
-- Extract all files verbatim into `./frontend/` (websites/SPAs/PWAs) or `./app_mirror/` (app bundles) and `./backend/static_responses/`.
-- Rewrite **only** absolute origin URLs (`https://target.com`) to local/relative paths. Preserve `<head>`, JSON-LD, comments, `data-*`, ARIA, hidden inputs, `<noscript>`, `<template>`, and inline SVGs untouched.
-- **Port 3000 Isolation:** Keep Port `3000` strictly identical to the live target (`x-powered-by` disabled, zero invented routes, zero unmirrored `helmet` headers). Isolate any local SQLite API and Admin Console strictly on Port `3001` (`127.0.0.1`).
+- **Zero Invention:** Never invent, redesign, or hand-code frontend HTML, CSS, JS, fonts, icons, images, or app resources. Extract all files verbatim into `./frontend/` (or `./app_mirror/`) and `./backend/static_responses/`.
+- **Origin-Only Rewrites:** Rewrite **only** absolute target origin URLs to local/relative paths. Preserve `<head>`, JSON-LD, comments, `data-*`, ARIA, hidden inputs, `<noscript>`, `<template>`, and inline SVGs untouched.
+- **Port 3000 Strict Isolation:** Zero invented routes, zero unmirrored `helmet`/security headers, exact `200`/`301`/`302`/`403`/`404`/`405` status codes and bodies, and zero leaks to the live origin. Isolate any local SQLite API and Admin Console strictly on `127.0.0.1:3001`.
+- **Mandatory Permission Gate:** Always run `security_audit.mjs`, present the severity-ranked report, and **STOP** to ask for explicit user approval before modifying any file.
 
 ## Workflow
 
-### Phase 1: Target Detection, Probing & Verbatim Extraction
-
-Run [detect_and_mirror.mjs](./scripts/detect_and_mirror.mjs):
+### Phase 1: Hybrid Static + Runtime Extraction (`scripts/detect_and_mirror.mjs`)
 
 ```bash
-# For a website, SPA, or PWA:
-node ./scripts/detect_and_mirror.mjs --target https://example.com/ --frontend ./frontend --responses ./backend/static_responses
+# Website / SSR / MPA / SPA / PWA (with Playwright runtime chunk interception & --resume support):
+node ./scripts/detect_and_mirror.mjs --target https://example.com/ --frontend ./frontend --responses ./backend/static_responses --resume
 
-# For an app package or local bundle (Electron, Tauri, Capacitor, APK/unpacked bundle):
+# App package or local bundle (Electron / Tauri / Capacitor / APK / ZIP / directory):
 node ./scripts/detect_and_mirror.mjs --target ./path/to/app_bundle --app-out ./app_mirror --responses ./backend/static_responses
 ```
 
-- **Web / SPA / PWA:** Crawls `robots.txt`, `sitemap.xml`, internal `<a href>`, `<form action>`, `manifest.json`/`site.webmanifest`, `sw.js`, CSS `url(...)`/`@import`, `srcset`, and JS bundles; probes `/admin/`, `/login/`, `/wp-admin/`, `/api/`, asset directories (`403`), `GET` form endpoints (`405`), trailing-slash redirects (`301`), and unknown paths (`404`). Saves exact bodies, status codes, and headers in `./backend/static_responses/manifest.json`.
-- **App Bundles:** Copies every file verbatim into `./app_mirror/`, records SHA-256 checksums for every asset/binary, and extracts manifest/config metadata.
+- Captures static routes/assets (`robots.txt`, `sitemap.xml`, `<a href>`, `<form action>`, CSS `url()`, `<picture>`/`srcset`, `manifest.json`/`site.webmanifest`, `sw.js` precache lists) with bounded concurrency, exponential backoff retries, and SHA-256 incremental resume.
+- Runs Playwright response interception to capture runtime-loaded lazy JS chunks, dynamic `import()`, CSS `@font-face` subsets, `.wasm` binaries, and hydration JSON.
+- Probes `/admin/`, `/login/`, `/wp-admin/`, `/api/`, asset directories (`403`), `GET` form endpoints (`405`), trailing-slash paths (`301`/`302`), and unknown paths (`404`), saving exact status codes, headers, and bodies into `./backend/static_responses/manifest.json`.
+- For app bundles, copies every asset/binary verbatim into `./app_mirror/` (supporting `.asar` / `.zip` / `.apk` extraction when available) and records SHA-256 checksums for every file.
 
-### Phase 2: Strict Dual-Port Server (Web / SPA / PWA)
-
-Start [server_template.mjs](./scripts/server_template.mjs):
+### Phase 2: Hardened Dual-Port Server (`scripts/server_template.mjs`)
 
 ```bash
 node ./scripts/server_template.mjs --frontend ./frontend --responses ./backend/static_responses --port 3000 --admin-port 3001
 ```
 
-- **Port 3000 (`mirrorApp`):** Serves `./frontend/` with exact `301` trailing-slash redirects, `403` directory blocks, `405` on `GET` form endpoints, and custom `404` HTML on unmatched routes (including `/admin/`).
-- **Port 3001 (`adminApp`, optional):** Starts only when forms exist (or `--with-backend` is passed). Runs SQLite form persistence and `/admin` UI strictly isolated from Port `3000`.
+- **Port 3000 (`mirrorApp`):** Replays exact mirrored headers, `301`/`302` redirects, `403` directory blocks, `405` on `GET` form endpoints (with optional `--handle-form-post` SQLite persistence on `POST`), and custom `404` HTML on unmatched routes (including `/admin/`). Blocks double-encoded path traversal, null bytes, dotfiles, and open redirects.
+- **Port 3001 (`adminApp`, `127.0.0.1` only):** Isolated SQLite API + CSP-hardened Admin Console (`X-Admin-Key` verified with SHA-256 + `crypto.timingSafeEqual`, strict CORS, rate limits, `100kb` payload limits, CSV formula escaping, generic JSON error handler).
 
-### Phase 3: Infinite 100% Parity Loop
-
-Run [verify_parity.mjs](./scripts/verify_parity.mjs):
+### Phase 3: Parity Verification & Self-Healing Loop (`scripts/verify_parity.mjs`)
 
 ```bash
-node ./scripts/verify_parity.mjs --live https://example.com --local http://localhost:3000 --manifest ./backend/static_responses/manifest.json --out ./verify_artifacts
-# Or for app bundles:
+node ./scripts/verify_parity.mjs --live https://example.com --local http://localhost:3000 --manifest ./backend/static_responses/manifest.json --out ./verify_artifacts --diff-dir ./.mirror-diffs
+# App bundle verification:
 node ./scripts/verify_parity.mjs --mode app --source ./path/to/app_bundle --mirror ./app_mirror --manifest ./backend/static_responses/manifest.json --out ./verify_artifacts
 ```
 
-Do **not** proceed to Phase 4 until exit code is `0`:
-- **Web / SPA / PWA:** 100% HTTP status/redirect/header parity, 100% `<head>`/JSON-LD/hidden-element/`<body>` DOM parity, 0 broken images, 0 console errors on `200` routes, 0 live-origin network leaks, and `0px` (or `<= 0.001%` subpixel anti-aliasing) pixel diff across `1440×900` and `390×844` (including `/admin/` `404`).
-- **App Bundles:** 100% SHA-256 hash match across every asset/binary, manifest/config parity, and 0 missing local resource references.
-- **Fix Loop:** On any failure, fetch the exact missing original file or fix the path rewrite/server rule and re-run `verify_parity.mjs` from the start.
+Do **not** proceed to Phase 4 until `verify_parity.mjs` exits `0`:
+- Verifies 100% HTTP status/redirect/header parity, `<head>`/JSON-LD/hidden/`<body>` DOM parity, font/image parity, interactive nav/menu smoke checks, and `1440×900` + `390×844` `pixelmatch` parity (`<= 0.001%` diff).
+- On any pixel mismatch, saves `_live.png`, `_local.png`, and `_diff.png` into `./.mirror-diffs/` and prints the exact failing selector/asset/network URL so missing assets or rewrite bugs can be fixed and re-verified immediately.
 
-### Phase 4: Automatic Vulnerability Analysis & Permission Gate
-
-Once 100% parity is achieved, run [security_audit.mjs](./scripts/security_audit.mjs):
+### Phase 4: Vulnerability Audit & Mandatory Permission Gate (`scripts/security_audit.mjs`)
 
 ```bash
 node ./scripts/security_audit.mjs --backend ./backend --frontend ./frontend --app-mirror ./app_mirror --responses ./backend/static_responses
 ```
 
-1. Present the severity-ranked **Vulnerability Report** (`Severity | Category | Location | Risk | Proposed Fix`).
-2. **MANDATORY PERMISSION GATE:** Ask explicitly:
-   > *"Do you want me to apply these security fixes now?"*
-   **STOP** and do not edit any mirrored or backend file until the user approves.
-3. If the user approves:
-   - Apply all fixes without altering Port `3000` visual/DOM/HTTP parity.
-   - Delete synthetic test rows from SQLite and reset `sqlite_sequence` (`DELETE FROM sqlite_sequence;`).
-   - Re-run `verify_parity.mjs` to confirm 100% parity remains intact.
-4. Output a concise verification table (`Route / Artifact | Status | Parity Checks | Desktop Diff | Mobile Diff`).
+1. Output the severity-ranked **Vulnerability Report** (`Critical / High / Medium / Low`).
+2. **STOP and ask explicitly:**
+   `PERMISSION GATE: Do you want me to apply these security fixes now?`
+3. Only after user approval: apply fixes without breaking Port `3000` parity, delete synthetic SQLite test rows (`DELETE FROM sqlite_sequence;`), and re-run `verify_parity.mjs` to confirm 100% parity.
 
-## Self-Test
+## Self-Test & Cross-Agent Installation
 
-Validate the skill itself anytime with:
-
-```bash
-node ./scripts/test_skill.mjs
-```
-
-## Cross-Agent Installation
-
-- **Claude Code:** Copy `verbatim-mirror/` to `~/.claude/skills/verbatim-mirror/` (or `.claude/skills/verbatim-mirror/`).
-- **Antigravity:** Copy `verbatim-mirror/` to `~/.gemini/config/skills/verbatim-mirror/` (or `.agents/skills/verbatim-mirror/`).
-- **Codex:** Copy `verbatim-mirror/` to `~/.codex/skills/verbatim-mirror/` (or `.agents/skills/verbatim-mirror/`).
+- Self-test: `node ./scripts/test_skill.mjs`
+- **Claude Code:** `~/.claude/skills/verbatim-mirror/`
+- **Antigravity:** `~/.gemini/config/skills/verbatim-mirror/`
+- **Codex:** `~/.codex/skills/verbatim-mirror/`

@@ -2,8 +2,9 @@
 /**
  * Dual-Port Strict Mirror & Isolated SQLite Backend Template for verbatim-mirror.
  *
- * Port 3000: Strict verbatim static mirror (zero invented routes or headers).
- * Port 3001: Optional isolated SQLite API + Admin Console bound to 127.0.0.1.
+ * Port 3000: Strict verbatim static mirror (zero invented routes or headers,
+ *            exact 200/301/302/403/404/405 parity, optional live-endpoint POST persistence).
+ * Port 3001: Isolated SQLite API + CSP-hardened Admin Console bound strictly to 127.0.0.1.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,8 +22,7 @@ function resolvePkg(name) {
   ];
   for (const base of candidates) {
     try {
-      const resolved = require.resolve(name, { paths: [base] });
-      return require(resolved);
+      return require(require.resolve(name, { paths: [base] }));
     } catch {}
   }
   return require(name);
@@ -38,7 +38,8 @@ function parseArgs(argv) {
     port: Number(process.env.PORT || 3000),
     adminPort: Number(process.env.ADMIN_PORT || 3001),
     dbPath: process.env.DB_PATH || './backend/data/mirror.db',
-    withBackend: false
+    withBackend: false,
+    handleFormPost: process.env.HANDLE_FORM_POST === 'true'
   };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
@@ -49,6 +50,7 @@ function parseArgs(argv) {
     else if (k === '--admin-port' && v) { args.adminPort = Number(v); i++; }
     else if (k === '--db' && v) { args.dbPath = v; i++; }
     else if (k === '--with-backend') { args.withBackend = true; }
+    else if (k === '--handle-form-post') { args.handleFormPost = true; }
   }
   return args;
 }
@@ -75,14 +77,30 @@ function applyMirroredHeaders(res, headers = {}) {
 
 const SENSITIVE_PATH_RE = /(^|\/)\.(env|git|hg|svn|htaccess|htpasswd|ds_store)(\/|$)|\.(db|db-wal|db-shm|sqlite|sqlite3|sql|bak|swp|log|pem|key)$/i;
 
-function isUnsafePath(rawUrl, decodedPath) {
+function decodeMulti(raw) {
+  let cur = String(raw || '');
+  for (let i = 0; i < 3; i++) {
+    try {
+      const next = decodeURIComponent(cur);
+      if (next === cur) return cur;
+      cur = next;
+    } catch {
+      return null;
+    }
+  }
+  return cur;
+}
+
+function isUnsafePath(rawUrl, decodedOnce, decodedMulti) {
   const pathOnly = String(rawUrl || '').split('?')[0];
-  if (decodedPath === null) return true;
-  if (decodedPath.includes('\0') || pathOnly.includes('\0')) return true;
-  if (pathOnly.includes('\\') || decodedPath.includes('\\')) return true;
-  if (pathOnly.startsWith('//') || decodedPath.startsWith('//')) return true;
-  if (decodedPath.split('/').some(s => s === '..' || s === '.')) return true;
-  if (SENSITIVE_PATH_RE.test(decodedPath)) return true;
+  if (decodedOnce === null || decodedMulti === null) return true;
+  for (const candidate of [pathOnly, decodedOnce, decodedMulti]) {
+    if (candidate.includes('\0')) return true;
+    if (candidate.includes('\\')) return true;
+    if (candidate.startsWith('//')) return true;
+    if (candidate.split('/').some(s => s === '..' || s === '.')) return true;
+    if (SENSITIVE_PATH_RE.test(candidate)) return true;
+  }
   return false;
 }
 
@@ -110,6 +128,30 @@ const submitLimiter = rateLimit({
   message: { ok: false, error: 'Too many submissions. Please try again shortly.' }
 });
 
+// Initialize optional SQLite DB when backend or live-form POST handling is enabled
+const hasForms = Array.isArray(manifest.discoveredForms) && manifest.discoveredForms.length > 0;
+const backendEnabled = opts.withBackend || opts.handleFormPost || hasForms || process.env.ENABLE_BACKEND === 'true';
+let db = null;
+if (backendEnabled) {
+  const Database = resolvePkg('better-sqlite3');
+  const dbPath = path.resolve(opts.dbPath);
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  db = new Database(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS submissions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      form_type TEXT NOT NULL DEFAULT 'general',
+      payload_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'new',
+      notes TEXT NOT NULL DEFAULT '',
+      ip_address TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+}
+
 // ============================================================================
 // PORT 3000: Strict Verbatim Static Mirror
 // ============================================================================
@@ -128,26 +170,43 @@ function send404(res) {
 }
 
 mirrorApp.use((req, res, next) => {
-  let decodedPath = null;
+  let decodedOnce = null;
   try {
-    decodedPath = decodeURIComponent(req.path);
+    decodedOnce = decodeURIComponent(req.path);
   } catch {
-    decodedPath = null;
+    decodedOnce = null;
   }
-  if (isUnsafePath(req.originalUrl, decodedPath)) {
+  const decodedMulti = decodeMulti(req.originalUrl.split('?')[0]);
+  if (isUnsafePath(req.originalUrl, decodedOnce, decodedMulti)) {
     return send404(res);
   }
-  req._safeDecodedPath = decodedPath;
+  req._safeDecodedPath = decodedOnce;
   next();
 });
 
 for (const [routePath, meta] of Object.entries(manifest.methodNotAllowed || {})) {
   const body = readOptional(path.join(RESP_DIR, meta.file));
-  mirrorApp.post(routePath, submitLimiter, (_req, res) => {
-    res.status(meta.status || 405);
-    applyMirroredHeaders(res, meta.headers);
-    res.send(body);
-  });
+  if (opts.handleFormPost && db) {
+    mirrorApp.post(
+      routePath,
+      submitLimiter,
+      express.json({ limit: '100kb' }),
+      express.urlencoded({ extended: false, limit: '100kb' }),
+      (req, res) => {
+        const payload = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+        const info = db.prepare(
+          'INSERT INTO submissions (form_type, payload_json, ip_address) VALUES (?, ?, ?)'
+        ).run(routePath.replace(/^\/+/, '').slice(0, 64) || 'form', JSON.stringify(payload), String(req.socket.remoteAddress || ''));
+        return res.status(200).json({ ok: true, id: info.lastInsertRowid, message: 'Submission saved.' });
+      }
+    );
+  } else {
+    mirrorApp.post(routePath, submitLimiter, (_req, res) => {
+      res.status(meta.status || 405);
+      applyMirroredHeaders(res, meta.headers);
+      res.send(body);
+    });
+  }
   mirrorApp.all(routePath, (_req, res) => {
     res.status(meta.status || 405);
     applyMirroredHeaders(res, meta.headers);
@@ -182,6 +241,7 @@ mirrorApp.use((req, res) => {
     return send404(res);
   }
 
+  // Exact trailing-slash redirect matching live behavior
   if (manifest.trailingSlashRedirect !== false && !decodedPath.endsWith('/')) {
     const rawHost = String(req.get('host') || '');
     const safeHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawHost) ? rawHost : `localhost:${opts.port}`;
@@ -193,7 +253,7 @@ mirrorApp.use((req, res) => {
     } catch {
       return send404(res);
     }
-    res.status(301);
+    res.status(manifest.redirect301?.status || 301);
     res.setHeader('Location', location);
     res.setHeader('Content-Type', 'text/html');
     return res.send(HTML_301);
@@ -214,12 +274,20 @@ mirrorApp.use((req, res) => {
     return res.send(HTML_403);
   }
 
+  // SPA fallback ONLY when observed on the live target
+  if (manifest.spaFallback === true && fs.existsSync(path.join(FRONTEND_DIR, 'index.html'))) {
+    return res.status(200).type('text/html').sendFile(path.join(FRONTEND_DIR, 'index.html'));
+  }
+
   return send404(res);
 });
 
 mirrorApp.use((err, _req, res, _next) => {
+  if (res.headersSent) return;
+  if (err && err.type === 'entity.too.large') return res.status(413).type('text/plain').send('Payload too large.');
+  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) return res.status(400).type('text/plain').send('Malformed request body.');
   console.error('[mirror] Internal error:', err?.message || 'Unknown error');
-  if (!res.headersSent) res.status(500).type('text/plain').send('Internal server error.');
+  return res.status(500).type('text/plain').send('Internal server error.');
 });
 
 mirrorApp.listen(opts.port, '127.0.0.1', () => {
@@ -227,36 +295,17 @@ mirrorApp.listen(opts.port, '127.0.0.1', () => {
 });
 
 // ============================================================================
-// PORT 3001: Optional Isolated SQLite API + Admin Console (127.0.0.1 only)
+// PORT 3001: Isolated SQLite API + Admin Console (127.0.0.1 only)
 // ============================================================================
-const hasForms = Array.isArray(manifest.discoveredForms) && manifest.discoveredForms.length > 0;
-if (opts.withBackend || hasForms || process.env.ENABLE_BACKEND === 'true') {
+if (backendEnabled && db) {
   const helmet = resolvePkg('helmet');
   const cors = resolvePkg('cors');
-  const Database = resolvePkg('better-sqlite3');
 
   const ADMIN_KEY = String(process.env.ADMIN_KEY || '');
   if (!ADMIN_KEY || ADMIN_KEY.length < 24 || /^(change-me|replace-with)/i.test(ADMIN_KEY)) {
     console.error('FATAL: ADMIN_KEY environment variable must be set to a strong secret (>= 24 chars).');
     process.exit(1);
   }
-
-  const dbPath = path.resolve(opts.dbPath);
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new Database(dbPath);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    CREATE TABLE IF NOT EXISTS submissions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      form_type TEXT NOT NULL DEFAULT 'general',
-      payload_json TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'new',
-      notes TEXT NOT NULL DEFAULT '',
-      ip_address TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-  `);
 
   const adminApp = express();
   adminApp.disable('x-powered-by');

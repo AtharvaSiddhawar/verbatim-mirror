@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 /**
- * 100% Parity Verification Script for verbatim-mirror.
- * Supports:
- *   - Web / SPA / PWA mode: HTTP status/redirect/header parity, <head>/hidden/DOM/style/font/img parity, Playwright + pixelmatch diff.
- *   - App Bundle mode: SHA-256 checksum verification for every file, manifest/config parity, and local resource reference checks.
+ * Peak Parity Verification & Self-Healing Diagnostics for verbatim-mirror.
+ * - HTTP status, redirect, and header parity across discovered/probed routes.
+ * - Deep <head>, hidden-element, DOM, style, font, and image parity.
+ * - Desktop (1440x900) & Mobile (390x844) pixelmatch screenshot diff.
+ * - Saves mismatched live/local/diff PNGs to ./.mirror-diffs/ and reports exact failing selectors/URLs.
+ * - Interactive nav/menu smoke check on local 200 routes.
+ * - App bundle SHA-256 checksum parity verification.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,8 +25,7 @@ function resolvePkg(name) {
   ];
   for (const base of candidates) {
     try {
-      const resolved = require.resolve(name, { paths: [base] });
-      return require(resolved);
+      return require(require.resolve(name, { paths: [base] }));
     } catch {}
   }
   return require(name);
@@ -38,8 +40,10 @@ function parseArgs(argv) {
     mirror: './app_mirror',
     manifest: './backend/static_responses/manifest.json',
     out: './verify_artifacts',
+    diffDir: './.mirror-diffs',
     threshold: 0.1,
     maxDiffPct: 0.001,
+    noSmoke: false,
     chromePath: process.env.CHROME_PATH || ''
   };
   for (let i = 2; i < argv.length; i++) {
@@ -52,8 +56,10 @@ function parseArgs(argv) {
     else if (k === '--mirror' && v) { args.mirror = v; i++; }
     else if (k === '--manifest' && v) { args.manifest = v; i++; }
     else if (k === '--out' && v) { args.out = v; i++; }
+    else if (k === '--diff-dir' && v) { args.diffDir = v; i++; }
     else if (k === '--threshold' && v) { args.threshold = Number(v); i++; }
     else if (k === '--max-diff-pct' && v) { args.maxDiffPct = Number(v); i++; }
+    else if (k === '--no-smoke') { args.noSmoke = true; }
     else if (k === '--chrome' && v) { args.chromePath = v; i++; }
   }
   return args;
@@ -97,7 +103,7 @@ async function fetchWithRetry(url, opts = {}, attempts = 4) {
       return await fetch(url, opts);
     } catch (err) {
       if (i === attempts) throw err;
-      await new Promise(r => setTimeout(r, 1500));
+      await new Promise(r => setTimeout(r, 1200));
     }
   }
 }
@@ -153,7 +159,7 @@ async function auditHttpParity(liveOrigin, localOrigin, probePaths) {
   return { results, mismatches };
 }
 
-async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin) {
+async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke) {
   const context = await browser.newContext({
     viewport: { width: vp.width, height: vp.height },
     deviceScaleFactor: 1
@@ -164,6 +170,7 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin) {
   const livePortPart = liveParsed.port ? `:${liveParsed.port}` : '';
   const liveHostPart = `(?:www\\.)?${escapeRegExp(liveParsed.hostname)}${escapeRegExp(livePortPart)}`;
   const liveHostRe = new RegExp(`^https?:\\/\\/${liveHostPart}(?:\\/|$)`, 'i');
+
   const consoleErrors = [];
   const pageErrors = [];
   const failedRequests = [];
@@ -208,7 +215,7 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin) {
       break;
     } catch (err) {
       if (attempt === 4) throw err;
-      await page.waitForTimeout(2500);
+      await page.waitForTimeout(2000);
     }
   }
   const navStatus = navRes ? navRes.status() : 0;
@@ -329,8 +336,61 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin) {
   });
 
   const pngBuffer = await page.screenshot({ fullPage: true, animations: 'disabled' });
-  await context.close();
-  return { navStatus, telemetry, pngBuffer, consoleErrors, pageErrors, failedRequests, unexpectedHttpErrors, liveLeaks };
+
+  // Interactive smoke check on local 200 pages (after screenshot so UI state isn't mutated before diff)
+  const smokeIssues = [];
+  if (runSmoke && routeObj.expectedStatus === 200) {
+    try {
+      const toggle = await page.$('.menu-toggle, button[aria-controls], button[aria-expanded]');
+      if (toggle && (await toggle.isVisible())) {
+        await toggle.click();
+        await page.waitForTimeout(150);
+        await toggle.click();
+      }
+      const badNavLinks = await page.evaluate(() => {
+        const navLinks = Array.from(document.querySelectorAll('header a[href], nav a[href]'));
+        return navLinks
+          .map(a => a.getAttribute('href'))
+          .filter(h => !h || h === 'undefined' || h === 'null');
+      });
+      if (badNavLinks.length) smokeIssues.push(`Invalid nav hrefs: ${badNavLinks.join(', ')}`);
+    } catch (e) {
+      smokeIssues.push(`Smoke interaction error: ${e.message}`);
+    }
+  }
+
+  // Helper to resolve DOM selector at mismatch point if caller later asks
+  const resolveSelectorAt = async (x, y) => {
+    try {
+      return await page.evaluate(({ px, py }) => {
+        window.scrollTo(0, Math.max(0, py - 200));
+        const viewY = py - window.scrollY;
+        const el = document.elementFromPoint(px, viewY);
+        if (!el) return null;
+        const id = el.id ? `#${el.id}` : '';
+        const cls = typeof el.className === 'string' && el.className.trim()
+          ? '.' + el.className.trim().split(/\s+/).join('.')
+          : '';
+        return `${el.tagName.toLowerCase()}${id}${cls}`;
+      }, { px: x, py: y });
+    } catch {
+      return null;
+    }
+  };
+
+  return {
+    navStatus,
+    telemetry,
+    pngBuffer,
+    consoleErrors,
+    pageErrors,
+    failedRequests,
+    unexpectedHttpErrors,
+    liveLeaks,
+    smokeIssues,
+    resolveSelectorAt,
+    close: () => context.close()
+  };
 }
 
 function normalizeHead(headTags, liveOrigin, localOrigin) {
@@ -345,7 +405,7 @@ function normalizeHead(headTags, liveOrigin, localOrigin) {
   };
 }
 
-function comparePngs(bufA, bufB, diffPath, threshold, PNG, pixelmatch) {
+function comparePngs(bufA, bufB, threshold, PNG, pixelmatch) {
   const imgA = PNG.sync.read(bufA);
   const imgB = PNG.sync.read(bufB);
   const width = Math.max(imgA.width, imgB.width);
@@ -363,8 +423,29 @@ function comparePngs(bufA, bufB, diffPath, threshold, PNG, pixelmatch) {
   const mismatched = pixelmatch(pad(imgA), pad(imgB), diff.data, width, height, { threshold });
   const totalPixels = width * height;
   const mismatchPct = Number(((mismatched / totalPixels) * 100).toFixed(4));
-  if (mismatched > 0) fs.writeFileSync(diffPath, PNG.sync.write(diff));
-  return { liveSize: `${imgA.width}x${imgA.height}`, localSize: `${imgB.width}x${imgB.height}`, sizeMatch, mismatched, totalPixels, mismatchPct };
+
+  let firstMismatch = null;
+  if (mismatched > 0) {
+    outer: for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        if (diff.data[i] === 255 && diff.data[i + 1] === 0 && diff.data[i + 2] === 0) {
+          firstMismatch = { x, y };
+          break outer;
+        }
+      }
+    }
+  }
+  return {
+    liveSize: `${imgA.width}x${imgA.height}`,
+    localSize: `${imgB.width}x${imgB.height}`,
+    sizeMatch,
+    mismatched,
+    totalPixels,
+    mismatchPct,
+    firstMismatch,
+    diffBuffer: mismatched > 0 ? PNG.sync.write(diff) : null
+  };
 }
 
 function verifyAppBundle(opts, manifest) {
@@ -385,7 +466,7 @@ function verifyAppBundle(opts, manifest) {
     if (actualHash !== f.sha256) {
       hashMismatches.push({ relPath: f.relPath, expected: f.sha256, actual: actualHash });
     }
-    if (sourceRoot) {
+    if (sourceRoot && fs.existsSync(sourceRoot) && fs.statSync(sourceRoot).isDirectory()) {
       const srcPath = path.join(sourceRoot, f.relPath);
       if (!fs.existsSync(srcPath) || sha256File(srcPath) !== actualHash) {
         hashMismatches.push({ relPath: f.relPath, reason: 'Source/mirror hash divergence' });
@@ -447,7 +528,9 @@ async function main() {
   const { PNG } = resolvePkg('pngjs');
 
   const outDir = path.resolve(opts.out);
+  const diffDir = path.resolve(opts.diffDir);
   fs.mkdirSync(outDir, { recursive: true });
+  fs.mkdirSync(diffDir, { recursive: true });
 
   const probePaths = manifest?.probedEndpoints?.length
     ? [...new Set(manifest.probedEndpoints.map(e => e.path))]
@@ -478,9 +561,24 @@ async function main() {
   for (const routeObj of browserRoutes) {
     for (const vp of viewports) {
       const slug = (routeObj.path === '/' ? 'home' : routeObj.path.replace(/^\/|\/$/g, '').replace(/\//g, '_')) + '_' + vp.name;
-      const live = await capturePage(browser, opts.live, routeObj, vp, opts.live);
-      const local = await capturePage(browser, opts.local, routeObj, vp, opts.live);
-      const px = comparePngs(live.pngBuffer, local.pngBuffer, path.join(outDir, `${slug}_diff.png`), opts.threshold, PNG, pixelmatch);
+      const live = await capturePage(browser, opts.live, routeObj, vp, opts.live, false);
+      const local = await capturePage(browser, opts.local, routeObj, vp, opts.live, !opts.noSmoke);
+      const px = comparePngs(live.pngBuffer, local.pngBuffer, opts.threshold, PNG, pixelmatch);
+
+      let failingSelector = null;
+      if (px.mismatchPct > opts.maxDiffPct || px.mismatched > 0) {
+        if (px.firstMismatch) {
+          failingSelector = await local.resolveSelectorAt(px.firstMismatch.x, px.firstMismatch.y);
+        }
+        if (px.mismatchPct > opts.maxDiffPct) {
+          fs.writeFileSync(path.join(diffDir, `${slug}_live.png`), live.pngBuffer);
+          fs.writeFileSync(path.join(diffDir, `${slug}_local.png`), local.pngBuffer);
+          if (px.diffBuffer) fs.writeFileSync(path.join(diffDir, `${slug}_diff.png`), px.diffBuffer);
+        }
+      }
+
+      await live.close();
+      await local.close();
 
       const headMatch = JSON.stringify(normalizeHead(live.telemetry.headTags, opts.live, opts.local)) ===
         JSON.stringify(normalizeHead(local.telemetry.headTags, opts.live, opts.local));
@@ -503,13 +601,23 @@ async function main() {
         stylesMatch,
         fontsMatch,
         imgsMatch,
-        px,
+        px: {
+          liveSize: px.liveSize,
+          localSize: px.localSize,
+          sizeMatch: px.sizeMatch,
+          mismatched: px.mismatched,
+          totalPixels: px.totalPixels,
+          mismatchPct: px.mismatchPct,
+          firstMismatch: px.firstMismatch,
+          failingSelector
+        },
         brokenImgs: local.telemetry.domCounts.brokenImgs,
         unexpectedHttp: local.unexpectedHttpErrors,
         failedReqs: local.failedRequests,
         consoleErrors: local.consoleErrors,
         pageErrors: local.pageErrors,
-        liveLeaks: local.liveLeaks
+        liveLeaks: local.liveLeaks,
+        smokeIssues: local.smokeIssues
       });
     }
   }
@@ -540,12 +648,15 @@ async function main() {
     if (!r.fontsMatch) reasons.push('fontsMatch=false');
     if (!r.imgsMatch) reasons.push('imgsMatch=false');
     if (!r.px.sizeMatch) reasons.push(`size ${r.px.localSize}!=${r.px.liveSize}`);
-    if (r.px.mismatchPct > opts.maxDiffPct) reasons.push(`px=${r.px.mismatchPct}%`);
+    if (r.px.mismatchPct > opts.maxDiffPct) {
+      reasons.push(`px=${r.px.mismatchPct}% (first=${JSON.stringify(r.px.firstMismatch)}, selector=${r.px.failingSelector || 'unknown'}, diffs saved to ${diffDir})`);
+    }
     if (r.brokenImgs > 0) reasons.push(`brokenImgs=${r.brokenImgs}`);
     if (r.unexpectedHttp.length) reasons.push(`unexpectedHttp=${JSON.stringify(r.unexpectedHttp)}`);
     if (r.failedReqs.length) reasons.push(`failedReqs=${JSON.stringify(r.failedReqs)}`);
     if (r.pageErrors.length) reasons.push(`pageErrors=${JSON.stringify(r.pageErrors)}`);
     if (r.liveLeaks.length) reasons.push(`liveLeaks=${JSON.stringify(r.liveLeaks)}`);
+    if (r.smokeIssues.length) reasons.push(`smokeIssues=${JSON.stringify(r.smokeIssues)}`);
     if (r.localStatus === 200 && r.consoleErrors.length) reasons.push(`consoleErrors=${JSON.stringify(r.consoleErrors)}`);
     if (reasons.length) failures.push(`${r.route} (${r.viewport}): ${reasons.join('; ')}`);
   }
