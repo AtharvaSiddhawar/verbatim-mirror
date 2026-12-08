@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 /**
- * Dual-Port Strict Mirror & Isolated SQLite Backend Template for verbatim-mirror.
+ * Dual-Port Strict Mirror & Isolated SQLite Backend Template (v3) for verbatim-mirror.
  *
- * Port 3000: Strict verbatim static mirror (zero invented routes or headers,
- *            exact 200/301/302/403/404/405 parity, optional live-endpoint POST persistence).
+ * Port 3000: Strict verbatim static mirror + optional offline API/GraphQL replay (--replay-api-mocks).
  * Port 3001: Isolated SQLite API + CSP-hardened Admin Console bound strictly to 127.0.0.1.
  */
 import fs from 'node:fs';
@@ -15,8 +14,10 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 
 function resolvePkg(name) {
+  const skillRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const candidates = [
     process.cwd(),
+    skillRoot,
     path.resolve(process.cwd(), 'backend'),
     path.dirname(fileURLToPath(import.meta.url))
   ];
@@ -39,7 +40,8 @@ function parseArgs(argv) {
     adminPort: Number(process.env.ADMIN_PORT || 3001),
     dbPath: process.env.DB_PATH || './backend/data/mirror.db',
     withBackend: false,
-    handleFormPost: process.env.HANDLE_FORM_POST === 'true'
+    handleFormPost: process.env.HANDLE_FORM_POST === 'true',
+    replayApiMocks: process.env.REPLAY_API_MOCKS === 'true'
   };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
@@ -51,6 +53,7 @@ function parseArgs(argv) {
     else if (k === '--db' && v) { args.dbPath = v; i++; }
     else if (k === '--with-backend') { args.withBackend = true; }
     else if (k === '--handle-form-post') { args.handleFormPost = true; }
+    else if (k === '--replay-api-mocks') { args.replayApiMocks = true; }
   }
   return args;
 }
@@ -73,6 +76,22 @@ function applyMirroredHeaders(res, headers = {}) {
   for (const key of forward) {
     if (headers[key]) res.setHeader(key, headers[key]);
   }
+}
+
+function normalizeBodyHash(rawBody, contentType = '') {
+  const s = String(rawBody || '').trim();
+  if (!s) return '';
+  if (contentType.includes('json') || s.startsWith('{') || s.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (parsed && typeof parsed === 'object' && typeof parsed.query === 'string') {
+        parsed.query = parsed.query.replace(/\s+/g, ' ').trim();
+      }
+      const canonical = JSON.stringify(parsed, Object.keys(parsed || {}).sort());
+      return crypto.createHash('sha256').update(Buffer.from(canonical, 'utf8')).digest('hex');
+    } catch {}
+  }
+  return crypto.createHash('sha256').update(Buffer.from(s, 'utf8')).digest('hex');
 }
 
 const SENSITIVE_PATH_RE = /(^|\/)\.(env|git|hg|svn|htaccess|htpasswd|ds_store)(\/|$)|\.(db|db-wal|db-shm|sqlite|sqlite3|sql|bak|swp|log|pem|key)$/i;
@@ -120,6 +139,11 @@ const HTML_403 = readOptional(
 );
 const HTML_404_PATH = path.join(FRONTEND_DIR, '404.html');
 
+const apiMocksPath = path.join(RESP_DIR, manifest.apiMocksFile || 'api_mocks.json');
+const apiMocks = (opts.replayApiMocks && fs.existsSync(apiMocksPath))
+  ? JSON.parse(fs.readFileSync(apiMocksPath, 'utf8'))
+  : [];
+
 const submitLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30,
@@ -128,7 +152,6 @@ const submitLimiter = rateLimit({
   message: { ok: false, error: 'Too many submissions. Please try again shortly.' }
 });
 
-// Initialize optional SQLite DB when backend or live-form POST handling is enabled
 const hasForms = Array.isArray(manifest.discoveredForms) && manifest.discoveredForms.length > 0;
 const backendEnabled = opts.withBackend || opts.handleFormPost || hasForms || process.env.ENABLE_BACKEND === 'true';
 let db = null;
@@ -183,6 +206,34 @@ mirrorApp.use((req, res, next) => {
   req._safeDecodedPath = decodedOnce;
   next();
 });
+
+// Offline API / GraphQL replay ONLY for explicitly recorded endpoints
+if (apiMocks.length > 0) {
+  const recordedPaths = new Set(apiMocks.map(m => m.path));
+  mirrorApp.use((req, res, next) => {
+    if (!recordedPaths.has(req.path)) return next();
+    const method = req.method.toUpperCase();
+    const pathWithQuery = req.originalUrl;
+
+    const dispatchMock = (rawBody) => {
+      const bodyHash = method === 'GET' ? '' : normalizeBodyHash(rawBody, req.get('content-type') || '');
+      const match =
+        apiMocks.find(m => m.method === method && m.pathWithQuery === pathWithQuery && m.bodyHash === bodyHash) ||
+        apiMocks.find(m => m.method === method && m.path === req.path && m.bodyHash === bodyHash) ||
+        apiMocks.find(m => m.method === method && m.path === req.path);
+      if (!match) return next();
+      res.status(match.status || 200);
+      applyMirroredHeaders(res, match.headers);
+      return res.send(match.responseBody);
+    };
+
+    if (method === 'GET' || method === 'HEAD') return dispatchMock('');
+    return express.text({ type: '*/*', limit: '100kb' })(req, res, (err) => {
+      if (err) return next(err);
+      return dispatchMock(typeof req.body === 'string' ? req.body : '');
+    });
+  });
+}
 
 for (const [routePath, meta] of Object.entries(manifest.methodNotAllowed || {})) {
   const body = readOptional(path.join(RESP_DIR, meta.file));
@@ -241,7 +292,6 @@ mirrorApp.use((req, res) => {
     return send404(res);
   }
 
-  // Exact trailing-slash redirect matching live behavior
   if (manifest.trailingSlashRedirect !== false && !decodedPath.endsWith('/')) {
     const rawHost = String(req.get('host') || '');
     const safeHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawHost) ? rawHost : `localhost:${opts.port}`;
@@ -265,6 +315,8 @@ mirrorApp.use((req, res) => {
   }
 
   if (fs.existsSync(fullTarget) && fs.statSync(fullTarget).isDirectory()) {
+    const isAssetDir = !Array.isArray(manifest.assetDirs) || manifest.assetDirs.includes(decodedPath);
+    if (!isAssetDir) return send404(res);
     res.status(manifest.directory403?.status || 403);
     applyMirroredHeaders(res, manifest.directory403?.headers || {
       'cache-control': 'private, no-cache, no-store, must-revalidate, max-age=0',
@@ -274,7 +326,6 @@ mirrorApp.use((req, res) => {
     return res.send(HTML_403);
   }
 
-  // SPA fallback ONLY when observed on the live target
   if (manifest.spaFallback === true && fs.existsSync(path.join(FRONTEND_DIR, 'index.html'))) {
     return res.status(200).type('text/html').sendFile(path.join(FRONTEND_DIR, 'index.html'));
   }

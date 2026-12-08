@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Peak Parity Verification & Self-Healing Diagnostics for verbatim-mirror.
+ * Peak Parity Verification & Self-Healing Diagnostics (v3) for verbatim-mirror.
+ * - Supports --auth [storageState.json] for authenticated SPAs.
  * - HTTP status, redirect, and header parity across discovered/probed routes.
  * - Deep <head>, hidden-element, DOM, style, font, and image parity.
- * - Desktop (1440x900) & Mobile (390x844) pixelmatch screenshot diff.
- * - Saves mismatched live/local/diff PNGs to ./.mirror-diffs/ and reports exact failing selectors/URLs.
+ * - Desktop (1440x900) & Mobile (390x844) pixelmatch diff + ./.mirror-diffs/ diagnostics.
  * - Interactive nav/menu smoke check on local 200 routes.
  * - App bundle SHA-256 checksum parity verification.
  */
@@ -17,8 +17,10 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 
 function resolvePkg(name) {
+  const skillRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const candidates = [
     process.cwd(),
+    skillRoot,
     path.resolve(process.cwd(), '.verify'),
     path.resolve(process.cwd(), 'backend'),
     path.dirname(fileURLToPath(import.meta.url))
@@ -41,6 +43,7 @@ function parseArgs(argv) {
     manifest: './backend/static_responses/manifest.json',
     out: './verify_artifacts',
     diffDir: './.mirror-diffs',
+    authPath: '',
     threshold: 0.1,
     maxDiffPct: 0.001,
     noSmoke: false,
@@ -57,6 +60,10 @@ function parseArgs(argv) {
     else if (k === '--manifest' && v) { args.manifest = v; i++; }
     else if (k === '--out' && v) { args.out = v; i++; }
     else if (k === '--diff-dir' && v) { args.diffDir = v; i++; }
+    else if (k === '--auth') {
+      if (v && !v.startsWith('--')) { args.authPath = v; i++; }
+      else { args.authPath = './.mirror-auth/storageState.json'; }
+    }
     else if (k === '--threshold' && v) { args.threshold = Number(v); i++; }
     else if (k === '--max-diff-pct' && v) { args.maxDiffPct = Number(v); i++; }
     else if (k === '--no-smoke') { args.noSmoke = true; }
@@ -97,6 +104,43 @@ function normUrlVal(val, liveOrigin, localOrigin) {
     .replace(new RegExp(`${escLive}(?=["'<\\s]|$)`, 'gi'), localOrigin);
 }
 
+function buildCookieHeader(storageState, targetUrl) {
+  if (!storageState?.cookies?.length) return '';
+  const u = new URL(targetUrl);
+  const host = u.hostname.toLowerCase();
+  const pathname = u.pathname || '/';
+  const pairs = [];
+  for (const c of storageState.cookies) {
+    const dom = String(c.domain || '').replace(/^\./, '').toLowerCase();
+    if (!dom) continue;
+    if ((host === dom || host.endsWith('.' + dom)) && pathname.startsWith(c.path || '/')) {
+      pairs.push(`${c.name}=${c.value}`);
+    }
+  }
+  return pairs.join('; ');
+}
+
+function cloneStorageStateForOrigin(storageState, liveOrigin, localOrigin) {
+  if (!storageState) return undefined;
+  const liveU = new URL(liveOrigin);
+  const localU = new URL(localOrigin);
+  const cookies = (storageState.cookies || []).flatMap(c => {
+    const base = { ...c };
+    const dom = String(c.domain || '').replace(/^\./, '').toLowerCase();
+    if (dom === liveU.hostname.toLowerCase() && liveU.hostname !== localU.hostname) {
+      return [base, { ...c, domain: localU.hostname }];
+    }
+    return [base];
+  });
+  const origins = (storageState.origins || []).flatMap(o => {
+    if (o.origin === liveOrigin && liveOrigin !== localOrigin) {
+      return [o, { ...o, origin: localOrigin }];
+    }
+    return [o];
+  });
+  return { cookies, origins };
+}
+
 async function fetchWithRetry(url, opts = {}, attempts = 4) {
   for (let i = 1; i <= attempts; i++) {
     try {
@@ -108,14 +152,16 @@ async function fetchWithRetry(url, opts = {}, attempts = 4) {
   }
 }
 
-async function auditHttpParity(liveOrigin, localOrigin, probePaths) {
+async function auditHttpParity(liveOrigin, localOrigin, probePaths, storageState) {
   const results = [];
   let mismatches = 0;
 
   for (const p of probePaths) {
+    const liveCookie = buildCookieHeader(storageState, liveOrigin + p);
+    const localCookie = buildCookieHeader(storageState, localOrigin + p);
     const [rLive, rLocal] = await Promise.all([
-      fetchWithRetry(liveOrigin + p, { redirect: 'manual' }),
-      fetchWithRetry(localOrigin + p, { redirect: 'manual' })
+      fetchWithRetry(liveOrigin + p, { redirect: 'manual', ...(liveCookie ? { headers: { Cookie: liveCookie } } : {}) }),
+      fetchWithRetry(localOrigin + p, { redirect: 'manual', ...(localCookie ? { headers: { Cookie: localCookie } } : {}) })
     ]);
     const liveLoc = rLive.headers.get('location')
       ? rLive.headers.get('location').replace(liveOrigin, localOrigin)
@@ -159,10 +205,11 @@ async function auditHttpParity(liveOrigin, localOrigin, probePaths) {
   return { results, mismatches };
 }
 
-async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke) {
+async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke, storageState) {
   const context = await browser.newContext({
     viewport: { width: vp.width, height: vp.height },
-    deviceScaleFactor: 1
+    deviceScaleFactor: 1,
+    ...(storageState ? { storageState } : {})
   });
   const page = await context.newPage();
 
@@ -252,7 +299,7 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke)
     window.scrollTo(0, 0);
     await new Promise(r => setTimeout(r, 400));
   });
-  await page.waitForTimeout(400);
+  await page.waitForTimeout(500);
 
   const telemetry = await page.evaluate(() => {
     const attrsObj = (el) => {
@@ -337,7 +384,6 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke)
 
   const pngBuffer = await page.screenshot({ fullPage: true, animations: 'disabled' });
 
-  // Interactive smoke check on local 200 pages (after screenshot so UI state isn't mutated before diff)
   const smokeIssues = [];
   if (runSmoke && routeObj.expectedStatus === 200) {
     try {
@@ -359,7 +405,6 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke)
     }
   }
 
-  // Helper to resolve DOM selector at mismatch point if caller later asks
   const resolveSelectorAt = async (x, y) => {
     try {
       return await page.evaluate(({ px, py }) => {
@@ -522,6 +567,13 @@ async function main() {
     }
   }
 
+  const rawAuthState = (opts.authPath && fs.existsSync(opts.authPath))
+    ? JSON.parse(fs.readFileSync(path.resolve(opts.authPath), 'utf8'))
+    : undefined;
+  const clonedAuthState = rawAuthState
+    ? cloneStorageStateForOrigin(rawAuthState, opts.live, opts.local)
+    : undefined;
+
   const { chromium } = resolvePkg('playwright-core');
   const pmMod = resolvePkg('pixelmatch');
   const pixelmatch = pmMod.default || pmMod;
@@ -543,7 +595,7 @@ async function main() {
     { path: '/non-existent-mirror-probe/', expectedStatus: 404 }
   ];
 
-  const httpAudit = await auditHttpParity(opts.live, opts.local, probePaths);
+  const httpAudit = await auditHttpParity(opts.live, opts.local, probePaths, clonedAuthState);
   console.log(`HTTP PARITY: ${httpAudit.results.length - httpAudit.mismatches}/${httpAudit.results.length} matches`);
 
   const browser = await chromium.launch({
@@ -561,8 +613,8 @@ async function main() {
   for (const routeObj of browserRoutes) {
     for (const vp of viewports) {
       const slug = (routeObj.path === '/' ? 'home' : routeObj.path.replace(/^\/|\/$/g, '').replace(/\//g, '_')) + '_' + vp.name;
-      const live = await capturePage(browser, opts.live, routeObj, vp, opts.live, false);
-      const local = await capturePage(browser, opts.local, routeObj, vp, opts.live, !opts.noSmoke);
+      const live = await capturePage(browser, opts.live, routeObj, vp, opts.live, false, clonedAuthState);
+      const local = await capturePage(browser, opts.local, routeObj, vp, opts.live, !opts.noSmoke, clonedAuthState);
       const px = comparePngs(live.pngBuffer, local.pngBuffer, opts.threshold, PNG, pixelmatch);
 
       let failingSelector = null;

@@ -1,0 +1,50 @@
+name: verbatim-mirror CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  self-test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install skill dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Install Playwright Chromium (Linux with system deps)
+        if: runner.os == 'Linux'
+        run: npx playwright-core install --with-deps chromium
+
+      - name: Install Playwright Chromium (macOS / Windows)
+        if: runner.os != 'Linux'
+        run: npx playwright-core install chromium
+
+      - name: Syntax check all skill scripts
+        shell: bash
+        run: |
+          set -e
+          node --check scripts/detect_and_mirror.mjs
+          node --check scripts/export_editable.mjs
+          node --check scripts/server_template.mjs
+          node --check scripts/verify_parity.mjs
+          node --check scripts/security_audit.mjs
+          node --check scripts/test_skill.mjs
+
+      - name: Run verbatim-mirror v3 self-test suite
+        run: node scripts/test_skill.mjs

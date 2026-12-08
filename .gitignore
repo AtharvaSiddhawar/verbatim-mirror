@@ -1,6 +1,4 @@
-﻿node_modules/
-.env
-*.sqlite
-*.db
-*.log
-.DS_Store
+node_modules/
+.mirror-auth/
+.mirror-diffs/
+verify_artifacts/

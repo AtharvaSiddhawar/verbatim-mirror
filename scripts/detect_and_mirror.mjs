@@ -1,22 +1,30 @@
 #!/usr/bin/env node
 /**
- * Hybrid Static + Playwright Network-Intercept Extractor for verbatim-mirror.
+ * Hybrid Static + Playwright Network-Intercept Extractor (v3) for verbatim-mirror.
  * Supports:
  *   - Websites / SSR / MPA / SPA / PWA (--target https://example.com/)
- *   - App packages / bundles: Electron (.asar), Tauri, Capacitor, APK/ZIP, local dirs (--target ./path/to/app)
+ *   - Auth-gated SPAs (--auth [storageState.json])
+ *   - Offline API/GraphQL JSON capture (api_mocks.json)
+ *   - Polite crawling & 429/503 Retry-After backoff (--delay-ms, --user-agent)
+ *   - Optional post-mirror maintainability export (--export-editable)
+ *   - App packages / bundles: Electron (.asar), Tauri, Capacitor, APK/ZIP, local dirs
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import readline from 'node:readline';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { exportEditable } from './export_editable.mjs';
 
 const require = createRequire(import.meta.url);
 
 function resolveOptionalPkg(name) {
+  const skillRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const candidates = [
     process.cwd(),
+    skillRoot,
     path.resolve(process.cwd(), '.verify'),
     path.resolve(process.cwd(), 'backend'),
     path.dirname(fileURLToPath(import.meta.url))
@@ -39,9 +47,15 @@ function parseArgs(argv) {
     frontend: './frontend',
     appOut: './app_mirror',
     responses: './backend/static_responses',
+    editableOut: './editable',
     localOrigin: 'http://localhost:3000',
     maxPages: 250,
     concurrency: 6,
+    delayMs: 0,
+    userAgent: '',
+    authPath: '',
+    useAuth: false,
+    exportEditable: false,
     resume: false,
     noBrowser: false,
     chromePath: process.env.CHROME_PATH || ''
@@ -53,9 +67,18 @@ function parseArgs(argv) {
     else if (k === '--frontend' && v) { args.frontend = v; i++; }
     else if (k === '--app-out' && v) { args.appOut = v; i++; }
     else if (k === '--responses' && v) { args.responses = v; i++; }
+    else if (k === '--editable-out' && v) { args.editableOut = v; i++; }
     else if (k === '--local-origin' && v) { args.localOrigin = v.replace(/\/+$/, ''); i++; }
     else if (k === '--max-pages' && v) { args.maxPages = Number(v) || 250; i++; }
     else if (k === '--concurrency' && v) { args.concurrency = Math.max(1, Number(v) || 6); i++; }
+    else if (k === '--delay-ms' && v) { args.delayMs = Math.max(0, Number(v) || 0); i++; }
+    else if (k === '--user-agent' && v) { args.userAgent = v; i++; }
+    else if (k === '--auth') {
+      args.useAuth = true;
+      if (v && !v.startsWith('--')) { args.authPath = v; i++; }
+      else { args.authPath = './.mirror-auth/storageState.json'; }
+    }
+    else if (k === '--export-editable') { args.exportEditable = true; }
     else if (k === '--resume') { args.resume = true; }
     else if (k === '--no-browser') { args.noBrowser = true; }
     else if (k === '--chrome' && v) { args.chromePath = v; i++; }
@@ -103,6 +126,22 @@ function sha256Buffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
+function normalizeBodyHash(rawBody, contentType = '') {
+  const s = String(rawBody || '').trim();
+  if (!s) return '';
+  if (contentType.includes('json') || s.startsWith('{') || s.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (parsed && typeof parsed === 'object' && typeof parsed.query === 'string') {
+        parsed.query = parsed.query.replace(/\s+/g, ' ').trim();
+      }
+      const canonical = JSON.stringify(parsed, Object.keys(parsed || {}).sort());
+      return sha256Buffer(Buffer.from(canonical, 'utf8'));
+    } catch {}
+  }
+  return sha256Buffer(Buffer.from(s, 'utf8'));
+}
+
 function saveFileIfChanged(dest, buf) {
   const nextHash = sha256Buffer(buf);
   if (fs.existsSync(dest)) {
@@ -112,6 +151,15 @@ function saveFileIfChanged(dest, buf) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.writeFileSync(dest, buf);
   return { written: true, sha256: nextHash };
+}
+
+function ensureGitignorePattern(pattern) {
+  const giPath = path.resolve('.gitignore');
+  const existing = fs.existsSync(giPath) ? fs.readFileSync(giPath, 'utf8') : '';
+  if (!existing.split(/\r?\n/).some(line => line.trim() === pattern)) {
+    const next = existing ? `${existing.replace(/\s*$/, '')}\n${pattern}\n` : `${pattern}\n`;
+    fs.writeFileSync(giPath, next, 'utf8');
+  }
 }
 
 function escapeRegExp(str) {
@@ -140,16 +188,65 @@ function localFilePath(outDir, urlPath) {
   return path.join(outDir, clean.slice(1));
 }
 
-async function fetchWithBackoff(url, opts = {}, maxAttempts = 4) {
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return 0;
+  const trimmed = String(headerVal).trim();
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) return Math.max(0, parsedDate - Date.now());
+  return 0;
+}
+
+function buildCookieHeader(storageState, targetUrl) {
+  if (!storageState?.cookies?.length) return '';
+  const u = new URL(targetUrl);
+  const host = u.hostname.toLowerCase();
+  const pathname = u.pathname || '/';
+  const pairs = [];
+  for (const c of storageState.cookies) {
+    const dom = String(c.domain || '').replace(/^\./, '').toLowerCase();
+    if (!dom) continue;
+    const hostMatches = host === dom || host.endsWith('.' + dom);
+    const pathMatches = pathname.startsWith(c.path || '/');
+    if (hostMatches && pathMatches) {
+      pairs.push(`${c.name}=${c.value}`);
+    }
+  }
+  return pairs.join('; ');
+}
+
+async function fetchWithBackoff(url, opts = {}, context = {}) {
+  const maxAttempts = context.maxAttempts || 4;
+  const delayMs = context.delayMs || 0;
+  const headers = new Headers(opts.headers || {});
+  if (context.userAgent && !headers.has('User-Agent')) {
+    headers.set('User-Agent', context.userAgent);
+  }
+  if (context.storageState) {
+    const cookieStr = buildCookieHeader(context.storageState, url);
+    if (cookieStr && !headers.has('Cookie')) headers.set('Cookie', cookieStr);
+  }
+
   let lastErr;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
     try {
-      return await fetch(url, opts);
+      const res = await fetch(url, { ...opts, headers });
+      if ((res.status === 429 || res.status === 503) && attempt < maxAttempts - 1) {
+        const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+        const expMs = 450 * Math.pow(2, attempt);
+        const jitter = Math.floor(Math.random() * 200);
+        const waitMs = Math.min(30000, Math.max(retryAfterMs, expMs) + jitter);
+        await res.arrayBuffer().catch(() => {});
+        await new Promise(r => setTimeout(r, waitMs));
+        continue;
+      }
+      return res;
     } catch (err) {
       lastErr = err;
       if (attempt < maxAttempts - 1) {
-        const delayMs = 350 * Math.pow(2, attempt) + Math.floor(Math.random() * 150);
-        await new Promise(r => setTimeout(r, delayMs));
+        const waitMs = 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 150);
+        await new Promise(r => setTimeout(r, waitMs));
       }
     }
   }
@@ -230,7 +327,6 @@ function extractFromCssOrJs(text, currentPath, targetOrigin, targetHost) {
   for (const m of text.matchAll(/import\s*\(\s*["']([^"']+)["']\s*\)/gi)) {
     classifyUrl(m[1], currentPath, targetOrigin, targetHost, pages, assets);
   }
-  // SW precache / asset literal lists
   for (const m of text.matchAll(/["'](\/[^"'\s)]+\.(?:js|mjs|css|woff2?|png|jpe?g|webp|svg|wasm|json|webmanifest))["']/gi)) {
     classifyUrl(m[1], currentPath, targetOrigin, targetHost, pages, assets);
   }
@@ -276,11 +372,48 @@ function findChromeExecutable(preferred) {
   return candidates.find(p => fs.existsSync(p)) || undefined;
 }
 
-async function captureRuntimeWithPlaywright(opts, targetOrigin, targetHost, routes, frontendDir, existingAssetHashes) {
+async function ensureAuthStorageState(opts, targetOrigin) {
+  if (!opts.useAuth) return null;
+  const authPath = path.resolve(opts.authPath);
+  ensureGitignorePattern('.mirror-auth/');
+  if (fs.existsSync(authPath)) {
+    console.log('[auth] Using existing storageState:', authPath);
+    return JSON.parse(fs.readFileSync(authPath, 'utf8'));
+  }
+
+  const pw = resolveOptionalPkg('playwright-core');
+  if (!pw) {
+    throw new Error('playwright-core is required for interactive --auth login.');
+  }
+  const executablePath = findChromeExecutable(opts.chromePath);
+  fs.mkdirSync(path.dirname(authPath), { recursive: true });
+  const browser = await pw.chromium.launch({ executablePath, headless: false });
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    ...(opts.userAgent ? { userAgent: opts.userAgent } : {})
+  });
+  const page = await context.newPage();
+  await page.goto(targetOrigin + '/', { waitUntil: 'load', timeout: 60000 });
+
+  await new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    rl.question('\n[auth] Complete login in the open browser window, then press ENTER to save session state...', () => {
+      rl.close();
+      resolve();
+    });
+  });
+
+  const state = await context.storageState({ path: authPath });
+  await browser.close();
+  console.log('[auth] Saved storageState to:', authPath);
+  return state;
+}
+
+async function captureRuntimeWithPlaywright(opts, targetOrigin, targetHost, routes, frontendDir, existingAssetHashes, storageState) {
   const pw = resolveOptionalPkg('playwright-core');
   if (!pw) {
     console.log('[runtime-intercept] playwright-core unavailable; skipping runtime capture.');
-    return { runtimeAssets: [], skipped: true };
+    return { runtimeAssets: [], apiMocks: [], skipped: true };
   }
   const executablePath = findChromeExecutable(opts.chromePath);
   const browser = await pw.chromium.launch({
@@ -289,22 +422,62 @@ async function captureRuntimeWithPlaywright(opts, targetOrigin, targetHost, rout
     args: ['--no-sandbox', '--disable-dev-shm-usage']
   });
 
-  const captured = new Map();
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const capturedAssets = new Map();
+  const apiMocksMap = new Map();
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    ...(opts.userAgent ? { userAgent: opts.userAgent } : {}),
+    ...(storageState ? { storageState } : {})
+  });
   const page = await context.newPage();
 
   page.on('response', async (res) => {
     try {
-      if (res.status() !== 200) return;
+      const req = res.request();
       const u = new URL(res.url());
       const h = u.hostname.toLowerCase();
       if (h !== targetHost && h !== `www.${targetHost}` && `www.${h}` !== targetHost) return;
       if (u.origin !== targetOrigin) return;
+
       const p = u.pathname;
+      const pathWithQuery = u.pathname + u.search;
+      const method = req.method().toUpperCase();
+      const resType = req.resourceType();
+      const contentType = (res.headers()['content-type'] || '').toLowerCase();
+
+      // Capture same-origin XHR/Fetch JSON / GraphQL API responses for offline replay
+      if ((resType === 'fetch' || resType === 'xhr') && (contentType.includes('application/json') || /graphql/i.test(p))) {
+        const postData = req.postData() || '';
+        const bodyHash = method === 'GET' ? '' : normalizeBodyHash(postData, req.headers()['content-type'] || '');
+        const mockKey = `${method}:${pathWithQuery}:${bodyHash}`;
+        if (!apiMocksMap.has(mockKey)) {
+          const textBody = await res.text();
+          apiMocksMap.set(mockKey, {
+            method,
+            path: p,
+            pathWithQuery,
+            bodyHash,
+            status: res.status(),
+            headers: {
+              'content-type': res.headers()['content-type'] || 'application/json; charset=utf-8',
+              ...(res.headers()['cache-control'] ? { 'cache-control': res.headers()['cache-control'] } : {})
+            },
+            responseBody: textBody
+          });
+        }
+        // Keep dynamic extensionless API endpoints strictly in api_mocks.json rather than creating directories inside ./frontend/
+        if (!ASSET_EXT_RE.test(p)) return;
+      }
+
+      if (res.status() !== 200) return;
       if (p.endsWith('/') || routes.includes(p)) return;
-      if (captured.has(p)) return;
+      if (capturedAssets.has(p)) return;
+      // Do not overwrite static files if this was a POST API endpoint or extensionless XHR/fetch call
+      if (method !== 'GET') return;
+      if ((resType === 'fetch' || resType === 'xhr') && !ASSET_EXT_RE.test(p)) return;
+
       const buf = await res.body();
-      captured.set(p, { buf, contentType: (res.headers()['content-type'] || '').toLowerCase() });
+      capturedAssets.set(p, { buf, contentType });
     } catch {}
   });
 
@@ -319,14 +492,14 @@ async function captureRuntimeWithPlaywright(opts, targetOrigin, targetHost, rout
         }
         window.scrollTo(0, 0);
       });
-      await page.waitForTimeout(800);
+      await page.waitForTimeout(900);
     } catch {}
   }
 
   await browser.close();
 
   const runtimeAssets = [];
-  for (const [p, { buf, contentType }] of captured.entries()) {
+  for (const [p, { buf, contentType }] of capturedAssets.entries()) {
     const dest = localFilePath(frontendDir, p);
     const isTextDoc = contentType.includes('text/html') || contentType.includes('xml');
     const outBuf = isTextDoc ? Buffer.from(rewriteOriginUrls(buf.toString('utf8'), targetOrigin, opts.localOrigin), 'utf8') : buf;
@@ -335,7 +508,7 @@ async function captureRuntimeWithPlaywright(opts, targetOrigin, targetHost, rout
     runtimeAssets.push(p);
     if (written) console.log('RUNTIME INTERCEPT:', p, outBuf.length);
   }
-  return { runtimeAssets, skipped: false };
+  return { runtimeAssets, apiMocks: [...apiMocksMap.values()], skipped: false };
 }
 
 async function mirrorWebTarget(opts) {
@@ -347,6 +520,9 @@ async function mirrorWebTarget(opts) {
   const manifestPath = path.join(respDir, 'manifest.json');
   fs.mkdirSync(frontendDir, { recursive: true });
   fs.mkdirSync(respDir, { recursive: true });
+
+  const storageState = await ensureAuthStorageState(opts, targetOrigin);
+  const fetchCtx = { delayMs: opts.delayMs, userAgent: opts.userAgent, storageState };
 
   const prevManifest = (opts.resume && fs.existsSync(manifestPath))
     ? JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
@@ -364,7 +540,7 @@ async function mirrorWebTarget(opts) {
   let isSpaOrPwa = false;
 
   try {
-    const rRes = await fetchWithBackoff(`${targetOrigin}/robots.txt`);
+    const rRes = await fetchWithBackoff(`${targetOrigin}/robots.txt`, {}, fetchCtx);
     if (rRes.ok) {
       const rTxt = await rRes.text();
       saveFileIfChanged(path.join(frontendDir, 'robots.txt'), Buffer.from(rewriteOriginUrls(rTxt, targetOrigin, opts.localOrigin), 'utf8'));
@@ -379,7 +555,7 @@ async function mirrorWebTarget(opts) {
 
   for (const smPath of ['/sitemap.xml', '/sitemap_index.xml']) {
     try {
-      const sRes = await fetchWithBackoff(`${targetOrigin}${smPath}`);
+      const sRes = await fetchWithBackoff(`${targetOrigin}${smPath}`, {}, fetchCtx);
       if (sRes.ok) {
         const sTxt = await sRes.text();
         saveFileIfChanged(localFilePath(frontendDir, smPath), Buffer.from(rewriteOriginUrls(sTxt, targetOrigin, opts.localOrigin), 'utf8'));
@@ -406,7 +582,7 @@ async function mirrorWebTarget(opts) {
 
     await runPool(batch, opts.concurrency, async (p) => {
       try {
-        const res = await fetchWithBackoff(`${targetOrigin}${p}`, { redirect: 'manual' });
+        const res = await fetchWithBackoff(`${targetOrigin}${p}`, { redirect: 'manual' }, fetchCtx);
         if (res.status >= 300 && res.status < 400) {
           const loc = res.headers.get('location');
           if (loc) {
@@ -472,12 +648,12 @@ async function mirrorWebTarget(opts) {
         const diskHash = sha256Buffer(fs.readFileSync(dest));
         if (diskHash === prevInfo.sha256) {
           try {
-            const headRes = await fetchWithBackoff(`${targetOrigin}${a}`, { method: 'HEAD' }, 2);
+            const headRes = await fetchWithBackoff(`${targetOrigin}${a}`, { method: 'HEAD' }, { ...fetchCtx, maxAttempts: 2 });
             const cl = Number(headRes.headers.get('content-length') || -1);
             const etag = headRes.headers.get('etag') || null;
             if ((etag && prevInfo.etag && etag === prevInfo.etag) || (cl > 0 && cl === prevInfo.bytes)) {
               skippedResume++;
-              if (/\.(css|js|mjs)$/i.test(a)) {
+              if (/\.(css|js|mjs|cjs)$/i.test(a)) {
                 const { assets } = extractFromCssOrJs(fs.readFileSync(dest, 'utf8'), a, targetOrigin, targetHost);
                 for (const na of assets) if (!visitedAssets.has(na)) assetQueue.push(na);
               }
@@ -488,7 +664,7 @@ async function mirrorWebTarget(opts) {
       }
 
       try {
-        const res = await fetchWithBackoff(`${targetOrigin}${a}`);
+        const res = await fetchWithBackoff(`${targetOrigin}${a}`, {}, fetchCtx);
         if (!res.ok) return;
         const buf = Buffer.from(await res.arrayBuffer());
         const { sha256 } = saveFileIfChanged(dest, buf);
@@ -500,7 +676,7 @@ async function mirrorWebTarget(opts) {
         };
         console.log('ASSET 200:', a, buf.length);
 
-        if (/\.(css|js|mjs)$/i.test(a)) {
+        if (/\.(css|js|mjs|cjs)$/i.test(a)) {
           const { assets } = extractFromCssOrJs(buf.toString('utf8'), a, targetOrigin, targetHost);
           for (const na of assets) if (!visitedAssets.has(na)) assetQueue.push(na);
         } else if (/\.(webmanifest|json)$/i.test(a)) {
@@ -525,8 +701,7 @@ async function mirrorWebTarget(opts) {
     });
   }
 
-  // Runtime Playwright network-intercept capture (captures lazy chunks, dynamic import(), font subsets, etc.)
-  let runtimeCapture = { runtimeAssets: [], skipped: true };
+  let runtimeCapture = { runtimeAssets: [], apiMocks: [], skipped: true };
   if (!opts.noBrowser) {
     runtimeCapture = await captureRuntimeWithPlaywright(
       opts,
@@ -534,7 +709,8 @@ async function mirrorWebTarget(opts) {
       targetHost,
       [...discovered200Routes],
       frontendDir,
-      assetHashes
+      assetHashes,
+      storageState
     );
     for (const ra of runtimeCapture.runtimeAssets) {
       visitedAssets.add(ra);
@@ -543,7 +719,13 @@ async function mirrorWebTarget(opts) {
     }
   }
 
-  // Probe standard paths, trailing-slash behavior, directory 403s, and GET on form actions
+  let apiMocksFile = null;
+  if (runtimeCapture.apiMocks.length > 0) {
+    apiMocksFile = 'api_mocks.json';
+    saveFileIfChanged(path.join(respDir, apiMocksFile), Buffer.from(JSON.stringify(runtimeCapture.apiMocks, null, 2), 'utf8'));
+    console.log(`API MOCKS SAVED: ${runtimeCapture.apiMocks.length} recorded JSON/GraphQL endpoints -> ${apiMocksFile}`);
+  }
+
   const probeSet = [
     ...new Set([
       ...STANDARD_PROBES,
@@ -562,7 +744,7 @@ async function mirrorWebTarget(opts) {
 
   await runPool(probeSet, opts.concurrency, async (p) => {
     try {
-      const res = await fetchWithBackoff(`${targetOrigin}${p}`, { redirect: 'manual' });
+      const res = await fetchWithBackoff(`${targetOrigin}${p}`, { redirect: 'manual' }, fetchCtx);
       const hdrs = pickHeaders(res.headers);
       const txt = await res.text();
       probedEndpoints.push({
@@ -611,6 +793,7 @@ async function mirrorWebTarget(opts) {
     crawledAt: new Date().toISOString(),
     trailingSlashRedirect,
     spaFallback,
+    apiMocksFile,
     discovered200Routes: [...discovered200Routes],
     discoveredForms: [...formEndpoints],
     discoveredAssets: [...visitedAssets],
@@ -628,6 +811,10 @@ async function mirrorWebTarget(opts) {
 
   saveFileIfChanged(manifestPath, Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
   console.log(`\nWEB MIRROR DONE (${manifest.targetType}): ${discovered200Routes.size} pages, ${visitedAssets.size} assets (${runtimeCapture.runtimeAssets.length} runtime), ${skippedResume} resumed, ${probedEndpoints.length} probes`);
+
+  if (opts.exportEditable) {
+    await exportEditable({ frontendDir, outDir: opts.editableOut, origin: targetOrigin });
+  }
 }
 
 function mirrorAppTarget(opts) {
@@ -644,7 +831,6 @@ function mirrorAppTarget(opts) {
   const files = [];
   let appFramework = 'local-bundle';
 
-  // Support single-file archives (.asar, .zip, .apk) in addition to unpacked directories
   const stat = fs.statSync(srcRoot);
   if (stat.isFile()) {
     const buf = fs.readFileSync(srcRoot);
@@ -656,8 +842,7 @@ function mirrorAppTarget(opts) {
       appFramework = 'electron-asar';
       const asarPkg = resolveOptionalPkg('@electron/asar') || resolveOptionalPkg('asar');
       if (asarPkg?.extractAll) {
-        const extractedDir = path.join(appOut, '_extracted_asar');
-        asarPkg.extractAll(srcRoot, extractedDir);
+        asarPkg.extractAll(srcRoot, path.join(appOut, '_extracted_asar'));
       }
     } else if (/\.(zip|apk)$/i.test(baseName)) {
       appFramework = /\.apk$/i.test(baseName) ? 'android-apk' : 'zip-bundle';
@@ -671,7 +856,6 @@ function mirrorAppTarget(opts) {
       } catch {}
     }
 
-    // Index any extracted files inside appOut
     function walkExtracted(dir) {
       for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, e.name);

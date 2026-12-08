@@ -1,0 +1,20 @@
+{
+  "name": "verbatim-mirror",
+  "version": "3.0.0",
+  "description": "Cross-agent verbatim website, SPA/PWA, and app bundle mirror skill with automated parity loop and security audit",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node scripts/test_skill.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.8.1",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
+    "pixelmatch": "^6.0.0",
+    "playwright-core": "^1.50.0",
+    "pngjs": "^7.0.0"
+  }
+}

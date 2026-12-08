@@ -339,8 +339,20 @@ function main() {
   runNpmAudit(backendRoot, findings);
 
   if (fs.existsSync(path.join(backendRoot, '.env'))) {
-    const giPath = path.resolve('.gitignore');
-    const gi = fs.existsSync(giPath) ? fs.readFileSync(giPath, 'utf8') : '';
+    const candidates = [
+      path.join(backendRoot, '.gitignore'),
+      path.join(path.dirname(backendRoot), '.gitignore')
+    ];
+    let cur = path.dirname(backendRoot);
+    while (cur && cur !== path.dirname(cur)) {
+      if (fs.existsSync(path.join(cur, '.git'))) {
+        candidates.push(path.join(cur, '.gitignore'));
+        break;
+      }
+      cur = path.dirname(cur);
+    }
+    const existingGi = [...new Set(candidates)].find(p => fs.existsSync(p));
+    const gi = existingGi ? fs.readFileSync(existingGi, 'utf8') : '';
     if (!/\.env/.test(gi)) {
       findings.push({
         severity: 'HIGH',
