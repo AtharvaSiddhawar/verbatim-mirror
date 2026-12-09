@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 /**
- * Peak Parity Verification & Self-Healing Diagnostics (v3) for verbatim-mirror.
+ * Peak Parity Verification & Differential Sandbox (v5) for verbatim-mirror.
  * - Supports --auth [storageState.json] for authenticated SPAs.
- * - HTTP status, redirect, and header parity across discovered/probed routes.
- * - Deep <head>, hidden-element, DOM, style, font, and image parity.
+ * - HTTP status, redirect, header (including COOP/COEP/CORP) & Range parity across discovered/probed routes.
+ * - Deep <head>, hidden-element, recursive Shadow DOM (#shadow-root), same-origin <iframe>, CSS, font & image parity.
+ * - Zero live-origin AND zero mirrored-CDN network leak verification.
+ * - Differential Parity Sandbox (--diff-sandbox, --allow-diff-selectors) comparing ./frontend/ vs ./improved/.
  * - Desktop (1440x900) & Mobile (390x844) pixelmatch diff + ./.mirror-diffs/ diagnostics.
  * - Interactive nav/menu smoke check on local 200 routes.
  * - App bundle SHA-256 checksum parity verification.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import http from 'node:http';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +47,10 @@ function parseArgs(argv) {
     out: './verify_artifacts',
     diffDir: './.mirror-diffs',
     authPath: '',
+    diffSandbox: false,
+    baseline: './frontend',
+    improved: './improved',
+    allowDiffSelectors: [],
     threshold: 0.1,
     maxDiffPct: 0.001,
     noSmoke: false,
@@ -60,6 +67,13 @@ function parseArgs(argv) {
     else if (k === '--manifest' && v) { args.manifest = v; i++; }
     else if (k === '--out' && v) { args.out = v; i++; }
     else if (k === '--diff-dir' && v) { args.diffDir = v; i++; }
+    else if (k === '--diff-sandbox') { args.diffSandbox = true; }
+    else if (k === '--baseline' && v) { args.baseline = v; i++; }
+    else if (k === '--improved' && v) { args.improved = v; i++; }
+    else if (k === '--allow-diff-selectors' && v) {
+      args.allowDiffSelectors = v.split(',').map(s => s.trim()).filter(Boolean);
+      i++;
+    }
     else if (k === '--auth') {
       if (v && !v.startsWith('--')) { args.authPath = v; i++; }
       else { args.authPath = './.mirror-auth/storageState.json'; }
@@ -94,14 +108,24 @@ function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function normUrlVal(val, liveOrigin, localOrigin) {
+function normUrlVal(val, liveOrigin, localOrigin, cdnMappings = []) {
   const escLive = escapeRegExp(liveOrigin);
   const escLocal = escapeRegExp(localOrigin);
-  return String(val ?? '')
+  let out = String(val ?? '')
     .replace(new RegExp(`^${escLive}/`, 'i'), '/')
     .replace(new RegExp(`^${escLocal}/`, 'i'), '/')
     .replace(new RegExp(`${escLive}/`, 'gi'), `${localOrigin}/`)
     .replace(new RegExp(`${escLive}(?=["'<\\s]|$)`, 'gi'), localOrigin);
+  try {
+    const liveU = new URL(liveOrigin);
+    const localU = new URL(localOrigin);
+    out = out.replace(new RegExp(`wss?:\\/\\/${escapeRegExp(liveU.host)}(?=[/"'\\s]|$)`, 'gi'), `ws://${localU.host}`);
+  } catch {}
+  for (const m of cdnMappings) {
+    if (m.originalUrl) out = out.replace(new RegExp(escapeRegExp(m.originalUrl), 'g'), m.localPath);
+    if (m.origin && m.pathname) out = out.replace(new RegExp(escapeRegExp(`${m.origin}${m.pathname}`), 'g'), m.localPath);
+  }
+  return out;
 }
 
 function buildCookieHeader(storageState, targetUrl) {
@@ -175,6 +199,10 @@ async function auditHttpParity(liveOrigin, localOrigin, probePaths, storageState
     const localXcto = rLocal.headers.get('x-content-type-options') || null;
     const liveXfo = rLive.headers.get('x-frame-options') || null;
     const localXfo = rLocal.headers.get('x-frame-options') || null;
+    const liveCoop = rLive.headers.get('cross-origin-opener-policy') || null;
+    const localCoop = rLocal.headers.get('cross-origin-opener-policy') || null;
+    const liveCoep = rLive.headers.get('cross-origin-embedder-policy') || null;
+    const localCoep = rLocal.headers.get('cross-origin-embedder-policy') || null;
 
     const ok =
       rLive.status === rLocal.status &&
@@ -182,7 +210,9 @@ async function auditHttpParity(liveOrigin, localOrigin, probePaths, storageState
       liveCt === localCt &&
       liveAllow === localAllow &&
       liveXcto === localXcto &&
-      liveXfo === localXfo;
+      liveXfo === localXfo &&
+      liveCoop === localCoop &&
+      liveCoep === localCoep;
 
     if (!ok) mismatches++;
     results.push({
@@ -199,13 +229,17 @@ async function auditHttpParity(liveOrigin, localOrigin, probePaths, storageState
       liveXcto,
       localXcto,
       liveXfo,
-      localXfo
+      localXfo,
+      liveCoop,
+      localCoop,
+      liveCoep,
+      localCoep
     });
   }
   return { results, mismatches };
 }
 
-async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke, storageState) {
+async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke, storageState, cdnMappings = [], allowSelectors = []) {
   const context = await browser.newContext({
     viewport: { width: vp.width, height: vp.height },
     deviceScaleFactor: 1,
@@ -217,12 +251,14 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke,
   const livePortPart = liveParsed.port ? `:${liveParsed.port}` : '';
   const liveHostPart = `(?:www\\.)?${escapeRegExp(liveParsed.hostname)}${escapeRegExp(livePortPart)}`;
   const liveHostRe = new RegExp(`^https?:\\/\\/${liveHostPart}(?:\\/|$)`, 'i');
+  const mirroredCdnOrigins = new Set((cdnMappings || []).map(m => m.origin).filter(Boolean));
 
   const consoleErrors = [];
   const pageErrors = [];
   const failedRequests = [];
   const unexpectedHttpErrors = [];
   const liveLeaks = [];
+  const cdnLeaks = [];
 
   page.on('console', (msg) => {
     if (msg.type() === 'error') consoleErrors.push(msg.text());
@@ -244,8 +280,17 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke,
   });
   if (baseUrl !== liveOrigin) {
     page.on('request', (req) => {
-      if (liveHostRe.test(req.url())) {
-        liveLeaks.push({ url: req.url(), type: req.resourceType() });
+      const rUrl = req.url();
+      if (liveHostRe.test(rUrl)) {
+        liveLeaks.push({ url: rUrl, type: req.resourceType() });
+      } else {
+        try {
+          const ru = new URL(rUrl);
+          const normOrigin = ru.origin.replace(/^ws(s?):/, 'http$1:');
+          if (mirroredCdnOrigins.has(normOrigin) || mirroredCdnOrigins.has(ru.origin)) {
+            cdnLeaks.push({ url: rUrl, type: req.resourceType() });
+          }
+        } catch {}
       }
     });
   }
@@ -258,6 +303,7 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke,
       failedRequests.length = 0;
       unexpectedHttpErrors.length = 0;
       liveLeaks.length = 0;
+      cdnLeaks.length = 0;
       navRes = await page.goto(baseUrl + routeObj.path, { waitUntil: 'load', timeout: 75000 });
       break;
     } catch (err) {
@@ -268,13 +314,47 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke,
   const navStatus = navRes ? navRes.status() : 0;
 
   await page.evaluate(async () => {
-    await document.fonts.ready;
-    for (const f of Array.from(document.fonts)) {
-      if (f.status === 'unloaded') {
-        try { await f.load(); } catch {}
+    const waitDocReady = async (doc) => {
+      if (!doc) return;
+      if (doc.fonts?.ready) {
+        await doc.fonts.ready;
+        for (const f of Array.from(doc.fonts)) {
+          if (f.status === 'unloaded') {
+            try { await f.load(); } catch {}
+          }
+        }
+        await doc.fonts.ready;
       }
+    };
+
+    const collectRoots = (root, out = []) => {
+      out.push(root);
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) collectRoots(el.shadowRoot, out);
+        if (el.tagName === 'IFRAME') {
+          try {
+            if (el.contentDocument) collectRoots(el.contentDocument, out);
+          } catch {}
+        }
+      }
+      return out;
+    };
+
+    // Wait for same-origin iframes to finish loading
+    for (const ifr of Array.from(document.querySelectorAll('iframe'))) {
+      try {
+        if (ifr.contentDocument && ifr.contentDocument.readyState !== 'complete') {
+          await new Promise(res => {
+            ifr.addEventListener('load', res, { once: true });
+            setTimeout(res, 5000);
+          });
+        }
+        await waitDocReady(ifr.contentDocument);
+      } catch {}
     }
-    await document.fonts.ready;
+
+    await waitDocReady(document);
+
     for (const el of Array.from(document.querySelectorAll('.reveal'))) {
       el.scrollIntoView({ behavior: 'instant', block: 'center' });
       const deadline = Date.now() + 1500;
@@ -282,26 +362,32 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke,
         await new Promise(r => setTimeout(r, 50));
       }
     }
-    for (const img of Array.from(document.images)) {
-      img.scrollIntoView({ behavior: 'instant', block: 'center' });
-      if (!img.complete || img.naturalWidth === 0) {
-        await new Promise(res => {
-          img.addEventListener('load', res, { once: true });
-          img.addEventListener('error', res, { once: true });
-          setTimeout(res, 8000);
-        });
-      }
-      if (img.decode) {
-        try { await img.decode(); } catch {}
+
+    const roots = collectRoots(document);
+    for (const r of roots) {
+      for (const img of Array.from(r.querySelectorAll('img'))) {
+        if (typeof img.scrollIntoView === 'function') {
+          img.scrollIntoView({ behavior: 'instant', block: 'center' });
+        }
+        if (!img.complete || img.naturalWidth === 0) {
+          await new Promise(res => {
+            img.addEventListener('load', res, { once: true });
+            img.addEventListener('error', res, { once: true });
+            setTimeout(res, 8000);
+          });
+        }
+        if (img.decode) {
+          try { await img.decode(); } catch {}
+        }
       }
     }
-    await new Promise(r => setTimeout(r, 900));
+    await new Promise(r => setTimeout(r, 1100));
     window.scrollTo(0, 0);
     await new Promise(r => setTimeout(r, 400));
   });
   await page.waitForTimeout(500);
 
-  const telemetry = await page.evaluate(() => {
+  const telemetry = await page.evaluate((allowSels) => {
     const attrsObj = (el) => {
       const out = {};
       for (const a of Array.from(el.attributes)) out[a.name] = a.value;
@@ -325,8 +411,7 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke,
       nw: i.naturalWidth,
       nh: i.naturalHeight
     }));
-    const getStyle = (sel) => {
-      const el = document.querySelector(sel);
+    const getStyle = (el) => {
       if (!el) return null;
       const cs = getComputedStyle(el);
       return {
@@ -337,6 +422,81 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke,
         bg: cs.backgroundColor
       };
     };
+
+    // Recursively inspect open #shadow-root trees & same-origin <iframe> documents
+    const deepDom = {
+      shadowRoots: 0,
+      shadowElements: 0,
+      shadowBrokenImgs: 0,
+      shadowStyles: [],
+      iframeDocs: 0,
+      iframeElements: 0,
+      iframeBrokenImgs: 0,
+      iframeStyles: [],
+      totalDeepImgs: 0
+    };
+    const allDeepImgs = [];
+
+    const walkDeep = (root, scope) => {
+      const els = Array.from(root.querySelectorAll('*'));
+      for (const el of els) {
+        if (scope === 'shadow') deepDom.shadowElements++;
+        else if (scope === 'iframe') deepDom.iframeElements++;
+
+        if (el.tagName === 'IMG') {
+          deepDom.totalDeepImgs++;
+          const nw = el.naturalWidth || 0;
+          const nh = el.naturalHeight || 0;
+          allDeepImgs.push({ scope, nw, nh });
+          if (nw === 0) {
+            if (scope === 'shadow') deepDom.shadowBrokenImgs++;
+            else if (scope === 'iframe') deepDom.iframeBrokenImgs++;
+          }
+        }
+        if (el.shadowRoot) {
+          deepDom.shadowRoots++;
+          const firstStyled = el.shadowRoot.querySelector(':not(style)');
+          if (firstStyled) deepDom.shadowStyles.push(getStyle(firstStyled));
+          walkDeep(el.shadowRoot, 'shadow');
+        }
+        if (el.tagName === 'IFRAME') {
+          try {
+            if (el.contentDocument && el.contentDocument.body) {
+              deepDom.iframeDocs++;
+              deepDom.iframeStyles.push(getStyle(el.contentDocument.body));
+              walkDeep(el.contentDocument, 'iframe');
+            }
+          } catch {}
+        }
+      }
+    };
+    walkDeep(document, 'document');
+
+    const allowRects = [];
+    let outsideDomCount = null;
+    if (Array.isArray(allowSels) && allowSels.length > 0) {
+      for (const sel of allowSels) {
+        try {
+          for (const el of document.querySelectorAll(sel)) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 || r.height > 0) {
+              allowRects.push({
+                left: Math.max(0, Math.floor(r.left + window.scrollX)),
+                top: Math.max(0, Math.floor(r.top + window.scrollY)),
+                right: Math.ceil(r.right + window.scrollX),
+                bottom: Math.ceil(r.bottom + window.scrollY)
+              });
+            }
+          }
+        } catch {}
+      }
+      const clone = document.body.cloneNode(true);
+      for (const sel of allowSels) {
+        try { clone.querySelectorAll(sel).forEach(n => n.remove()); } catch {}
+      }
+      outsideDomCount = clone.querySelectorAll('*').length;
+    }
+
     const fonts = [...new Set(
       Array.from(document.fonts)
         .filter(f => f.status === 'loaded')
@@ -371,16 +531,20 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke,
         form: document.querySelectorAll('form').length,
         bodyScripts: document.body.querySelectorAll('script').length
       },
+      allowRects,
+      outsideDomCount,
+      deepDom,
+      allDeepImgs,
       imgs,
       styles: {
-        body: getStyle('body'),
-        h1: getStyle('h1'),
-        header: getStyle('header'),
-        footer: getStyle('footer')
+        body: getStyle(document.querySelector('body')),
+        h1: getStyle(document.querySelector('h1')),
+        header: getStyle(document.querySelector('header')),
+        footer: getStyle(document.querySelector('footer'))
       },
       fonts
     };
-  });
+  }, allowSelectors);
 
   const pngBuffer = await page.screenshot({ fullPage: true, animations: 'disabled' });
 
@@ -432,40 +596,55 @@ async function capturePage(browser, baseUrl, routeObj, vp, liveOrigin, runSmoke,
     failedRequests,
     unexpectedHttpErrors,
     liveLeaks,
+    cdnLeaks,
     smokeIssues,
     resolveSelectorAt,
     close: () => context.close()
   };
 }
 
-function normalizeHead(headTags, liveOrigin, localOrigin) {
+function normalizeHead(headTags, liveOrigin, localOrigin, cdnMappings = []) {
   return {
     title: headTags.title,
-    metas: headTags.metas.map(m => ({ ...m, ...(m.content ? { content: normUrlVal(m.content, liveOrigin, localOrigin) } : {}) })),
-    links: headTags.links.map(l => ({ ...l, ...(l.href ? { href: normUrlVal(l.href, liveOrigin, localOrigin) } : {}) })),
+    metas: headTags.metas.map(m => ({ ...m, ...(m.content ? { content: normUrlVal(m.content, liveOrigin, localOrigin, cdnMappings) } : {}) })),
+    links: headTags.links.map(l => ({ ...l, ...(l.href ? { href: normUrlVal(l.href, liveOrigin, localOrigin, cdnMappings) } : {}) })),
     scripts: headTags.scripts.map(s => ({
-      attrs: { ...s.attrs, ...(s.attrs.src ? { src: normUrlVal(s.attrs.src, liveOrigin, localOrigin) } : {}) },
-      text: normUrlVal(s.text, liveOrigin, localOrigin)
+      attrs: { ...s.attrs, ...(s.attrs.src ? { src: normUrlVal(s.attrs.src, liveOrigin, localOrigin, cdnMappings) } : {}) },
+      text: normUrlVal(s.text, liveOrigin, localOrigin, cdnMappings)
     }))
   };
 }
 
-function comparePngs(bufA, bufB, threshold, PNG, pixelmatch) {
+function comparePngs(bufA, bufB, threshold, PNG, pixelmatch, maskedRects = []) {
   const imgA = PNG.sync.read(bufA);
   const imgB = PNG.sync.read(bufB);
   const width = Math.max(imgA.width, imgB.width);
   const height = Math.max(imgA.height, imgB.height);
   const sizeMatch = imgA.width === imgB.width && imgA.height === imgB.height;
   const pad = (src) => {
-    if (src.width === width && src.height === height) return src.data;
     const out = Buffer.alloc(width * height * 4, 255);
     for (let y = 0; y < src.height; y++) {
       src.data.copy(out, y * width * 4, y * src.width * 4, (y + 1) * src.width * 4);
     }
     return out;
   };
+  const bufAData = pad(imgA);
+  const bufBData = pad(imgB);
+  for (const r of maskedRects) {
+    const x0 = Math.max(0, Math.min(width, r.left));
+    const x1 = Math.max(0, Math.min(width, r.right));
+    const y0 = Math.max(0, Math.min(height, r.top));
+    const y1 = Math.max(0, Math.min(height, r.bottom));
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const i = (y * width + x) * 4;
+        bufAData[i] = 128; bufAData[i + 1] = 128; bufAData[i + 2] = 128; bufAData[i + 3] = 255;
+        bufBData[i] = 128; bufBData[i + 1] = 128; bufBData[i + 2] = 128; bufBData[i + 3] = 255;
+      }
+    }
+  }
   const diff = new PNG({ width, height });
-  const mismatched = pixelmatch(pad(imgA), pad(imgB), diff.data, width, height, { threshold });
+  const mismatched = pixelmatch(bufAData, bufBData, diff.data, width, height, { threshold });
   const totalPixels = width * height;
   const mismatchPct = Number(((mismatched / totalPixels) * 100).toFixed(4));
 
@@ -547,6 +726,70 @@ function verifyAppBundle(opts, manifest) {
   process.exit(report.passed ? 0 : 1);
 }
 
+const SANDBOX_MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm'
+};
+
+function startDirStaticServer(rootDir) {
+  const absRoot = path.resolve(rootDir);
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer((req, res) => {
+      const p = decodeURIComponent((req.url || '/').split('?')[0]);
+      const rel = p.replace(/^[/\\]+/, '');
+      let candidate = path.resolve(absRoot, rel);
+      if (candidate !== absRoot && !candidate.startsWith(absRoot + path.sep)) {
+        res.writeHead(404);
+        return res.end('Not found');
+      }
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        candidate = path.join(candidate, 'index.html');
+      }
+      if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+        const custom404 = path.join(absRoot, '404.html');
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(fs.existsSync(custom404) ? fs.readFileSync(custom404) : 'Not found');
+      }
+      const ext = path.extname(candidate).toLowerCase();
+      res.writeHead(200, { 'Content-Type': SANDBOX_MIME[ext] || 'application/octet-stream' });
+      return fs.createReadStream(candidate).pipe(res);
+    });
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      resolve({ server: srv, url: `http://127.0.0.1:${srv.address().port}` });
+    });
+  });
+}
+
+function discoverHtmlRoutes(rootDir) {
+  const absRoot = path.resolve(rootDir);
+  const routes = [];
+  if (!fs.existsSync(absRoot)) return ['/'];
+  function walk(dir) {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory() && e.name !== '_ext') walk(full);
+      else if (e.isFile() && e.name === 'index.html') {
+        const rel = path.relative(absRoot, dir).replace(/\\/g, '/');
+        routes.push(rel ? `/${rel}/` : '/');
+      }
+    }
+  }
+  walk(absRoot);
+  return routes.length ? routes : ['/'];
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
   const manifest = fs.existsSync(opts.manifest) ? JSON.parse(fs.readFileSync(opts.manifest, 'utf8')) : null;
@@ -554,170 +797,205 @@ async function main() {
     ? (manifest?.targetType === 'app-bundle' ? 'app' : 'web')
     : opts.mode;
 
-  if (resolvedMode === 'app') {
+  if (resolvedMode === 'app' && !opts.diffSandbox) {
     verifyAppBundle(opts, manifest);
     return;
   }
 
-  if (!opts.live) {
-    if (manifest?.origin) opts.live = manifest.origin;
-    else {
-      console.error('Missing --live URL for web verification.');
-      process.exit(1);
+  let sandboxServers = [];
+  try {
+    if (opts.diffSandbox && (!opts.live || opts.local === 'http://localhost:3000')) {
+      const sBase = await startDirStaticServer(opts.baseline);
+      const sImp = await startDirStaticServer(opts.improved);
+      sandboxServers = [sBase.server, sImp.server];
+      opts.live = sBase.url;
+      opts.local = sImp.url;
     }
-  }
 
-  const rawAuthState = (opts.authPath && fs.existsSync(opts.authPath))
-    ? JSON.parse(fs.readFileSync(path.resolve(opts.authPath), 'utf8'))
-    : undefined;
-  const clonedAuthState = rawAuthState
-    ? cloneStorageStateForOrigin(rawAuthState, opts.live, opts.local)
-    : undefined;
-
-  const { chromium } = resolvePkg('playwright-core');
-  const pmMod = resolvePkg('pixelmatch');
-  const pixelmatch = pmMod.default || pmMod;
-  const { PNG } = resolvePkg('pngjs');
-
-  const outDir = path.resolve(opts.out);
-  const diffDir = path.resolve(opts.diffDir);
-  fs.mkdirSync(outDir, { recursive: true });
-  fs.mkdirSync(diffDir, { recursive: true });
-
-  const probePaths = manifest?.probedEndpoints?.length
-    ? [...new Set(manifest.probedEndpoints.map(e => e.path))]
-    : ['/', '/robots.txt', '/sitemap.xml', '/admin/', '/non-existent-mirror-probe/'];
-
-  const routes200 = manifest?.discovered200Routes?.length ? manifest.discovered200Routes : ['/'];
-  const browserRoutes = [
-    ...routes200.map(p => ({ path: p, expectedStatus: 200 })),
-    { path: '/admin/', expectedStatus: (manifest?.probedEndpoints?.find(e => e.path === '/admin/')?.status) || 404 },
-    { path: '/non-existent-mirror-probe/', expectedStatus: 404 }
-  ];
-
-  const httpAudit = await auditHttpParity(opts.live, opts.local, probePaths, clonedAuthState);
-  console.log(`HTTP PARITY: ${httpAudit.results.length - httpAudit.mismatches}/${httpAudit.results.length} matches`);
-
-  const browser = await chromium.launch({
-    executablePath: findChromeExecutable(opts.chromePath),
-    headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage']
-  });
-
-  const viewports = [
-    { name: 'desktop', width: 1440, height: 900 },
-    { name: 'mobile', width: 390, height: 844 }
-  ];
-
-  const routeReports = [];
-  for (const routeObj of browserRoutes) {
-    for (const vp of viewports) {
-      const slug = (routeObj.path === '/' ? 'home' : routeObj.path.replace(/^\/|\/$/g, '').replace(/\//g, '_')) + '_' + vp.name;
-      const live = await capturePage(browser, opts.live, routeObj, vp, opts.live, false, clonedAuthState);
-      const local = await capturePage(browser, opts.local, routeObj, vp, opts.live, !opts.noSmoke, clonedAuthState);
-      const px = comparePngs(live.pngBuffer, local.pngBuffer, opts.threshold, PNG, pixelmatch);
-
-      let failingSelector = null;
-      if (px.mismatchPct > opts.maxDiffPct || px.mismatched > 0) {
-        if (px.firstMismatch) {
-          failingSelector = await local.resolveSelectorAt(px.firstMismatch.x, px.firstMismatch.y);
-        }
-        if (px.mismatchPct > opts.maxDiffPct) {
-          fs.writeFileSync(path.join(diffDir, `${slug}_live.png`), live.pngBuffer);
-          fs.writeFileSync(path.join(diffDir, `${slug}_local.png`), local.pngBuffer);
-          if (px.diffBuffer) fs.writeFileSync(path.join(diffDir, `${slug}_diff.png`), px.diffBuffer);
-        }
+    if (!opts.live) {
+      if (manifest?.origin) opts.live = manifest.origin;
+      else {
+        console.error('Missing --live URL for web verification.');
+        process.exit(1);
       }
+    }
 
-      await live.close();
-      await local.close();
+    const rawAuthState = (opts.authPath && fs.existsSync(opts.authPath))
+      ? JSON.parse(fs.readFileSync(path.resolve(opts.authPath), 'utf8'))
+      : undefined;
+    const clonedAuthState = rawAuthState
+      ? cloneStorageStateForOrigin(rawAuthState, opts.live, opts.local)
+      : undefined;
 
-      const headMatch = JSON.stringify(normalizeHead(live.telemetry.headTags, opts.live, opts.local)) ===
-        JSON.stringify(normalizeHead(local.telemetry.headTags, opts.live, opts.local));
-      const hiddenMatch = JSON.stringify(live.telemetry.hiddenStats) === JSON.stringify(local.telemetry.hiddenStats);
-      const domMatch = JSON.stringify(live.telemetry.domCounts) === JSON.stringify(local.telemetry.domCounts);
-      const stylesMatch = JSON.stringify(live.telemetry.styles) === JSON.stringify(local.telemetry.styles);
-      const fontsMatch = JSON.stringify(live.telemetry.fonts) === JSON.stringify(local.telemetry.fonts);
-      const imgsMatch = live.telemetry.imgs.length === local.telemetry.imgs.length &&
-        live.telemetry.imgs.every((li, i) => local.telemetry.imgs[i] && li.nw === local.telemetry.imgs[i].nw && li.nh === local.telemetry.imgs[i].nh);
+    const { chromium } = resolvePkg('playwright-core');
+    const pmMod = resolvePkg('pixelmatch');
+    const pixelmatch = pmMod.default || pmMod;
+    const { PNG } = resolvePkg('pngjs');
 
-      routeReports.push({
-        route: routeObj.path,
-        viewport: vp.name,
-        localStatus: local.navStatus,
-        liveStatus: live.navStatus,
-        statusMatch: local.navStatus === routeObj.expectedStatus && live.navStatus === routeObj.expectedStatus,
-        headMatch,
-        hiddenMatch,
-        domMatch,
-        stylesMatch,
-        fontsMatch,
-        imgsMatch,
-        px: {
-          liveSize: px.liveSize,
-          localSize: px.localSize,
-          sizeMatch: px.sizeMatch,
-          mismatched: px.mismatched,
-          totalPixels: px.totalPixels,
-          mismatchPct: px.mismatchPct,
-          firstMismatch: px.firstMismatch,
-          failingSelector
-        },
-        brokenImgs: local.telemetry.domCounts.brokenImgs,
-        unexpectedHttp: local.unexpectedHttpErrors,
-        failedReqs: local.failedRequests,
-        consoleErrors: local.consoleErrors,
-        pageErrors: local.pageErrors,
-        liveLeaks: local.liveLeaks,
-        smokeIssues: local.smokeIssues
-      });
+    const outDir = path.resolve(opts.out);
+    const diffDir = path.resolve(opts.diffDir);
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.mkdirSync(diffDir, { recursive: true });
+
+    const routes200 = opts.diffSandbox
+      ? (manifest?.discovered200Routes?.length ? manifest.discovered200Routes : discoverHtmlRoutes(opts.baseline))
+      : (manifest?.discovered200Routes?.length ? manifest.discovered200Routes : ['/']);
+
+    const probePaths = opts.diffSandbox
+      ? routes200
+      : (manifest?.probedEndpoints?.length
+        ? [...new Set(manifest.probedEndpoints.map(e => e.path))]
+        : ['/', '/robots.txt', '/sitemap.xml', '/admin/', '/non-existent-mirror-probe/']);
+
+    const browserRoutes = opts.diffSandbox
+      ? routes200.map(p => ({ path: p, expectedStatus: 200 }))
+      : [
+          ...routes200.map(p => ({ path: p, expectedStatus: 200 })),
+          { path: '/admin/', expectedStatus: (manifest?.probedEndpoints?.find(e => e.path === '/admin/')?.status) || 404 },
+          { path: '/non-existent-mirror-probe/', expectedStatus: 404 }
+        ];
+
+    const httpAudit = await auditHttpParity(opts.live, opts.local, probePaths, clonedAuthState);
+    console.log(`HTTP PARITY: ${httpAudit.results.length - httpAudit.mismatches}/${httpAudit.results.length} matches`);
+
+    const browser = await chromium.launch({
+      executablePath: findChromeExecutable(opts.chromePath),
+      headless: true,
+      args: ['--no-sandbox', '--disable-dev-shm-usage']
+    });
+
+    const viewports = [
+      { name: 'desktop', width: 1440, height: 900 },
+      { name: 'mobile', width: 390, height: 844 }
+    ];
+
+    const routeReports = [];
+    for (const routeObj of browserRoutes) {
+      for (const vp of viewports) {
+        const slug = (routeObj.path === '/' ? 'home' : routeObj.path.replace(/^\/|\/$/g, '').replace(/\//g, '_')) + '_' + vp.name;
+        const cdnMappings = manifest?.cdnMappings || [];
+        const live = await capturePage(browser, opts.live, routeObj, vp, opts.live, false, clonedAuthState, cdnMappings, opts.allowDiffSelectors);
+        const local = await capturePage(browser, opts.local, routeObj, vp, opts.live, !opts.noSmoke, clonedAuthState, cdnMappings, opts.allowDiffSelectors);
+        const maskedRects = [...(live.telemetry.allowRects || []), ...(local.telemetry.allowRects || [])];
+        const px = comparePngs(live.pngBuffer, local.pngBuffer, opts.threshold, PNG, pixelmatch, maskedRects);
+
+        let failingSelector = null;
+        if (px.mismatchPct > opts.maxDiffPct || px.mismatched > 0) {
+          if (px.firstMismatch) {
+            failingSelector = await local.resolveSelectorAt(px.firstMismatch.x, px.firstMismatch.y);
+          }
+          if (px.mismatchPct > opts.maxDiffPct) {
+            fs.writeFileSync(path.join(diffDir, `${slug}_live.png`), live.pngBuffer);
+            fs.writeFileSync(path.join(diffDir, `${slug}_local.png`), local.pngBuffer);
+            if (px.diffBuffer) fs.writeFileSync(path.join(diffDir, `${slug}_diff.png`), px.diffBuffer);
+          }
+        }
+
+        await live.close();
+        await local.close();
+
+        const hasMasks = opts.allowDiffSelectors.length > 0;
+        const headMatch = JSON.stringify(normalizeHead(live.telemetry.headTags, opts.live, opts.local, cdnMappings)) ===
+          JSON.stringify(normalizeHead(local.telemetry.headTags, opts.live, opts.local, cdnMappings));
+        const hiddenMatch = hasMasks ? true : (JSON.stringify(live.telemetry.hiddenStats) === JSON.stringify(local.telemetry.hiddenStats));
+        const domMatch = hasMasks
+          ? (live.telemetry.outsideDomCount === local.telemetry.outsideDomCount)
+          : (JSON.stringify(live.telemetry.domCounts) === JSON.stringify(local.telemetry.domCounts));
+        const deepMatch = hasMasks ? true : (JSON.stringify(live.telemetry.deepDom) === JSON.stringify(local.telemetry.deepDom));
+        const stylesMatch = hasMasks
+          ? (JSON.stringify(live.telemetry.styles.body) === JSON.stringify(local.telemetry.styles.body))
+          : (JSON.stringify(live.telemetry.styles) === JSON.stringify(local.telemetry.styles));
+        const fontsMatch = JSON.stringify(live.telemetry.fonts) === JSON.stringify(local.telemetry.fonts);
+        const imgsMatch = live.telemetry.allDeepImgs.length === local.telemetry.allDeepImgs.length &&
+          live.telemetry.allDeepImgs.every((li, i) => local.telemetry.allDeepImgs[i] && li.nw === local.telemetry.allDeepImgs[i].nw && li.nh === local.telemetry.allDeepImgs[i].nh);
+
+        routeReports.push({
+          route: routeObj.path,
+          viewport: vp.name,
+          localStatus: local.navStatus,
+          liveStatus: live.navStatus,
+          statusMatch: local.navStatus === routeObj.expectedStatus && live.navStatus === routeObj.expectedStatus,
+          headMatch,
+          hiddenMatch,
+          domMatch,
+          deepMatch,
+          stylesMatch,
+          fontsMatch,
+          imgsMatch,
+          maskedRegions: maskedRects.length,
+          px: {
+            liveSize: px.liveSize,
+            localSize: px.localSize,
+            sizeMatch: px.sizeMatch,
+            mismatched: px.mismatched,
+            totalPixels: px.totalPixels,
+            mismatchPct: px.mismatchPct,
+            firstMismatch: px.firstMismatch,
+            failingSelector
+          },
+          brokenImgs: local.telemetry.domCounts.brokenImgs + (local.telemetry.deepDom?.shadowBrokenImgs || 0) + (local.telemetry.deepDom?.iframeBrokenImgs || 0),
+          unexpectedHttp: local.unexpectedHttpErrors,
+          failedReqs: local.failedRequests,
+          consoleErrors: local.consoleErrors,
+          pageErrors: local.pageErrors,
+          liveLeaks: local.liveLeaks,
+          cdnLeaks: local.cdnLeaks,
+          smokeIssues: local.smokeIssues
+        });
+      }
+    }
+
+    await browser.close();
+    fs.writeFileSync(path.join(outDir, 'verify_report.json'), JSON.stringify({ httpAudit, routeReports }, null, 2));
+
+    console.log('\n| Route | Status | DOM/Head/CSS/Fonts | Desktop Diff | Mobile Diff |');
+    console.log('| :--- | :--- | :--- | :--- | :--- |');
+    for (const routeObj of browserRoutes) {
+      const d = routeReports.find(r => r.route === routeObj.path && r.viewport === 'desktop');
+      const m = routeReports.find(r => r.route === routeObj.path && r.viewport === 'mobile');
+      const metaOk = d.headMatch && d.hiddenMatch && d.domMatch && d.deepMatch && d.stylesMatch && d.fontsMatch && d.imgsMatch;
+      console.log(`| ${routeObj.path} | ${d.localStatus}/${d.liveStatus} | ${metaOk ? '100% Match' : 'MISMATCH'} | ${d.px.mismatchPct}% (${d.px.mismatched}px) | ${m.px.mismatchPct}% (${m.px.mismatched}px) |`);
+    }
+
+    const failures = [];
+    if (httpAudit.mismatches > 0) {
+      failures.push(`HTTP mismatches: ${httpAudit.results.filter(r => !r.ok).map(r => r.path).join(', ')}`);
+    }
+    for (const r of routeReports) {
+      const reasons = [];
+      if (!r.statusMatch) reasons.push(`status ${r.localStatus}!=${r.liveStatus}`);
+      if (!r.headMatch) reasons.push('headMatch=false');
+      if (!r.hiddenMatch) reasons.push('hiddenMatch=false');
+      if (!r.domMatch) reasons.push('domMatch=false');
+      if (!r.deepMatch) reasons.push('deepMatch=false (shadow/iframe mismatch)');
+      if (!r.stylesMatch) reasons.push('stylesMatch=false');
+      if (!r.fontsMatch) reasons.push('fontsMatch=false');
+      if (!r.imgsMatch) reasons.push('imgsMatch=false');
+      if (!r.px.sizeMatch) reasons.push(`size ${r.px.localSize}!=${r.px.liveSize}`);
+      if (r.px.mismatchPct > opts.maxDiffPct) {
+        reasons.push(`px=${r.px.mismatchPct}% (first=${JSON.stringify(r.px.firstMismatch)}, selector=${r.px.failingSelector || 'unknown'}, diffs saved to ${diffDir})`);
+      }
+      if (r.brokenImgs > 0) reasons.push(`brokenImgs=${r.brokenImgs}`);
+      if (r.unexpectedHttp.length) reasons.push(`unexpectedHttp=${JSON.stringify(r.unexpectedHttp)}`);
+      if (r.failedReqs.length) reasons.push(`failedReqs=${JSON.stringify(r.failedReqs)}`);
+      if (r.pageErrors.length) reasons.push(`pageErrors=${JSON.stringify(r.pageErrors)}`);
+      if (r.liveLeaks.length) reasons.push(`liveLeaks=${JSON.stringify(r.liveLeaks)}`);
+      if (r.cdnLeaks.length) reasons.push(`cdnLeaks=${JSON.stringify(r.cdnLeaks)}`);
+      if (r.smokeIssues.length) reasons.push(`smokeIssues=${JSON.stringify(r.smokeIssues)}`);
+      if (r.localStatus === 200 && r.consoleErrors.length) reasons.push(`consoleErrors=${JSON.stringify(r.consoleErrors)}`);
+      if (reasons.length) failures.push(`${r.route} (${r.viewport}): ${reasons.join('; ')}`);
+    }
+
+    if (failures.length) {
+      console.error('\nFAILURES:\n' + failures.map(f => '- ' + f).join('\n'));
+    }
+
+    process.exit(failures.length === 0 ? 0 : 1);
+  } finally {
+    for (const s of sandboxServers) {
+      try { s.close(); } catch {}
     }
   }
-
-  await browser.close();
-  fs.writeFileSync(path.join(outDir, 'verify_report.json'), JSON.stringify({ httpAudit, routeReports }, null, 2));
-
-  console.log('\n| Route | Status | DOM/Head/CSS/Fonts | Desktop Diff | Mobile Diff |');
-  console.log('| :--- | :--- | :--- | :--- | :--- |');
-  for (const routeObj of browserRoutes) {
-    const d = routeReports.find(r => r.route === routeObj.path && r.viewport === 'desktop');
-    const m = routeReports.find(r => r.route === routeObj.path && r.viewport === 'mobile');
-    const metaOk = d.headMatch && d.hiddenMatch && d.domMatch && d.stylesMatch && d.fontsMatch && d.imgsMatch;
-    console.log(`| ${routeObj.path} | ${d.localStatus}/${d.liveStatus} | ${metaOk ? '100% Match' : 'MISMATCH'} | ${d.px.mismatchPct}% (${d.px.mismatched}px) | ${m.px.mismatchPct}% (${m.px.mismatched}px) |`);
-  }
-
-  const failures = [];
-  if (httpAudit.mismatches > 0) {
-    failures.push(`HTTP mismatches: ${httpAudit.results.filter(r => !r.ok).map(r => r.path).join(', ')}`);
-  }
-  for (const r of routeReports) {
-    const reasons = [];
-    if (!r.statusMatch) reasons.push(`status ${r.localStatus}!=${r.liveStatus}`);
-    if (!r.headMatch) reasons.push('headMatch=false');
-    if (!r.hiddenMatch) reasons.push('hiddenMatch=false');
-    if (!r.domMatch) reasons.push('domMatch=false');
-    if (!r.stylesMatch) reasons.push('stylesMatch=false');
-    if (!r.fontsMatch) reasons.push('fontsMatch=false');
-    if (!r.imgsMatch) reasons.push('imgsMatch=false');
-    if (!r.px.sizeMatch) reasons.push(`size ${r.px.localSize}!=${r.px.liveSize}`);
-    if (r.px.mismatchPct > opts.maxDiffPct) {
-      reasons.push(`px=${r.px.mismatchPct}% (first=${JSON.stringify(r.px.firstMismatch)}, selector=${r.px.failingSelector || 'unknown'}, diffs saved to ${diffDir})`);
-    }
-    if (r.brokenImgs > 0) reasons.push(`brokenImgs=${r.brokenImgs}`);
-    if (r.unexpectedHttp.length) reasons.push(`unexpectedHttp=${JSON.stringify(r.unexpectedHttp)}`);
-    if (r.failedReqs.length) reasons.push(`failedReqs=${JSON.stringify(r.failedReqs)}`);
-    if (r.pageErrors.length) reasons.push(`pageErrors=${JSON.stringify(r.pageErrors)}`);
-    if (r.liveLeaks.length) reasons.push(`liveLeaks=${JSON.stringify(r.liveLeaks)}`);
-    if (r.smokeIssues.length) reasons.push(`smokeIssues=${JSON.stringify(r.smokeIssues)}`);
-    if (r.localStatus === 200 && r.consoleErrors.length) reasons.push(`consoleErrors=${JSON.stringify(r.consoleErrors)}`);
-    if (reasons.length) failures.push(`${r.route} (${r.viewport}): ${reasons.join('; ')}`);
-  }
-
-  if (failures.length) {
-    console.error('\nFAILURES:\n' + failures.map(f => '- ' + f).join('\n'));
-  }
-
-  process.exit(failures.length === 0 ? 0 : 1);
 }
 
 main().catch(err => {

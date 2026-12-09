@@ -1,7 +1,7 @@
 {
   "name": "verbatim-mirror",
-  "version": "3.0.0",
-  "description": "Cross-agent verbatim website, SPA/PWA, and app bundle mirror skill with automated parity loop and security audit",
+  "version": "5.0.0",
+  "description": "Cross-agent verbatim website, enterprise SPA/PWA, CDN, real-time stream, REA binary/WASM analysis, behavioral backend synthesis, and app bundle mirror skill",
   "private": true,
   "type": "module",
   "scripts": {

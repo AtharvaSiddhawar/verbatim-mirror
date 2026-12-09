@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
- * Dual-Port Strict Mirror & Isolated SQLite Backend Template (v3) for verbatim-mirror.
+ * Dual-Port Strict Mirror & Isolated SQLite Backend Template (v4) for verbatim-mirror.
  *
- * Port 3000: Strict verbatim static mirror + optional offline API/GraphQL replay (--replay-api-mocks).
+ * Port 3000: Strict verbatim static mirror + header-aware RSC/Vary negotiation,
+ *            HTTP 206 Partial Content byte-range streaming, /_ext/ CDN MIME replay,
+ *            and optional offline API (--replay-api-mocks) & WS/SSE stream replay (--replay-streams).
  * Port 3001: Isolated SQLite API + CSP-hardened Admin Console bound strictly to 127.0.0.1.
  */
 import fs from 'node:fs';
@@ -41,7 +43,9 @@ function parseArgs(argv) {
     dbPath: process.env.DB_PATH || './backend/data/mirror.db',
     withBackend: false,
     handleFormPost: process.env.HANDLE_FORM_POST === 'true',
-    replayApiMocks: process.env.REPLAY_API_MOCKS === 'true'
+    replayApiMocks: process.env.REPLAY_API_MOCKS === 'true',
+    replayStreams: process.env.REPLAY_STREAMS === 'true',
+    coopCoep: process.env.COOP_COEP === 'true'
   };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
@@ -54,6 +58,8 @@ function parseArgs(argv) {
     else if (k === '--with-backend') { args.withBackend = true; }
     else if (k === '--handle-form-post') { args.handleFormPost = true; }
     else if (k === '--replay-api-mocks') { args.replayApiMocks = true; }
+    else if (k === '--replay-streams') { args.replayStreams = true; }
+    else if (k === '--coop-coep') { args.coopCoep = true; }
   }
   return args;
 }
@@ -67,6 +73,11 @@ function applyMirroredHeaders(res, headers = {}) {
     'allow',
     'cache-control',
     'pragma',
+    'vary',
+    'accept-ranges',
+    'cross-origin-opener-policy',
+    'cross-origin-embedder-policy',
+    'cross-origin-resource-policy',
     'x-content-type-options',
     'x-frame-options',
     'referrer-policy',
@@ -140,9 +151,158 @@ const HTML_403 = readOptional(
 const HTML_404_PATH = path.join(FRONTEND_DIR, '404.html');
 
 const apiMocksPath = path.join(RESP_DIR, manifest.apiMocksFile || 'api_mocks.json');
-const apiMocks = (opts.replayApiMocks && fs.existsSync(apiMocksPath))
+const allLoadedMocks = fs.existsSync(apiMocksPath)
   ? JSON.parse(fs.readFileSync(apiMocksPath, 'utf8'))
   : [];
+const apiMocks = allLoadedMocks.filter(m => m.isNegotiated || opts.replayApiMocks);
+
+const wsMocksPath = path.join(RESP_DIR, manifest.wsMocksFile || 'ws_mocks.json');
+const wsMocks = (opts.replayStreams && fs.existsSync(wsMocksPath))
+  ? JSON.parse(fs.readFileSync(wsMocksPath, 'utf8'))
+  : [];
+
+const sseMocksPath = path.join(RESP_DIR, manifest.sseMocksFile || 'sse_mocks.json');
+const sseMocks = (opts.replayStreams && fs.existsSync(sseMocksPath))
+  ? JSON.parse(fs.readFileSync(sseMocksPath, 'utf8'))
+  : [];
+
+const cdnHeadersByLocalPath = new Map();
+for (const cm of manifest.cdnMappings || []) {
+  if (cm?.localPath && cm?.headers) cdnHeadersByLocalPath.set(cm.localPath, cm.headers);
+}
+
+const MIME_BY_EXT = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.wasm': 'application/wasm',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.pdf': 'application/pdf',
+  '.bin': 'application/octet-stream'
+};
+
+function scoreHeaderVariant(candidate, method, pathWithQuery, pathname, bodyHash, reqHeaders) {
+  if (candidate.method !== method) return -10000;
+  const candPath = candidate.pathname || candidate.path;
+  if (candPath !== pathname) return -10000;
+
+  const vh = candidate.varyHeaders || {};
+  const incRsc = String(reqHeaders['rsc'] || '').trim().toLowerCase();
+  const candRsc = String(vh['rsc'] || '').trim().toLowerCase();
+  if (Boolean(incRsc) !== Boolean(candRsc)) return -1000;
+  if (incRsc && candRsc && incRsc !== candRsc) return -1000;
+
+  const incHx = String(reqHeaders['hx-request'] || '').trim().toLowerCase();
+  const candHx = String(vh['hx-request'] || '').trim().toLowerCase();
+  if (Boolean(incHx) !== Boolean(candHx)) return -1000;
+
+  const incTree = String(reqHeaders['next-router-state-tree'] || '').trim();
+  const candTree = String(vh['next-router-state-tree'] || '').trim();
+  if (Boolean(candTree) && incTree !== candTree) return -500;
+
+  let score = 10;
+  if (candidate.pathWithQuery === pathWithQuery) score += 100;
+  else if ((candidate.query || '') === '' && pathWithQuery === pathname) score += 40;
+
+  if (candidate.bodyHash === bodyHash) score += 50;
+  else if (bodyHash && candidate.bodyHash && candidate.bodyHash !== bodyHash) score -= 20;
+
+  const reqAccept = String(reqHeaders['accept'] || '').toLowerCase();
+  const candAccept = String(vh['accept'] || '').toLowerCase();
+  const candCt = String(candidate.headers?.['content-type'] || '').toLowerCase();
+
+  if (reqAccept && reqAccept !== '*/*') {
+    if (candAccept && reqAccept === candAccept) score += 80;
+    else if (reqAccept.includes('application/json')) {
+      if (candCt.includes('application/json') || candAccept.includes('application/json')) score += 60;
+      else if (candCt.includes('text/html') || candCt.includes('text/x-component')) return -500;
+    } else if (reqAccept.includes('text/x-component')) {
+      if (candCt.includes('text/x-component') || candAccept.includes('text/x-component')) score += 60;
+      else if (candCt.includes('text/html') || candCt.includes('application/json')) return -500;
+    } else if (reqAccept.includes('text/html')) {
+      if (candCt.includes('text/html') || candAccept.includes('text/html')) score += 60;
+      else if (candCt.includes('application/json')) return -500;
+    }
+  } else if (candCt.includes('text/html')) {
+    score += 5;
+  }
+
+  for (const [hk, hv] of Object.entries(vh)) {
+    if (hk === 'accept') continue;
+    const iv = String(reqHeaders[hk] || '').trim().toLowerCase();
+    if (iv && iv === String(hv).trim().toLowerCase()) score += 40;
+  }
+  return score;
+}
+
+function buildWsFrame(payload, opcode = 0x1) {
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload ?? ''), 'utf8');
+  const len = data.length;
+  let hdr;
+  if (len < 126) {
+    hdr = Buffer.alloc(2);
+    hdr[0] = 0x80 | opcode;
+    hdr[1] = len;
+  } else if (len < 65536) {
+    hdr = Buffer.alloc(4);
+    hdr[0] = 0x80 | opcode;
+    hdr[1] = 126;
+    hdr.writeUInt16BE(len, 2);
+  } else {
+    hdr = Buffer.alloc(10);
+    hdr[0] = 0x80 | opcode;
+    hdr[1] = 127;
+    hdr.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([hdr, data]);
+}
+
+function parseWsFrames(buffer) {
+  const frames = [];
+  let offset = 0;
+  while (offset + 2 <= buffer.length) {
+    const b0 = buffer[offset];
+    const b1 = buffer[offset + 1];
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let payloadLen = b1 & 0x7f;
+    let pos = offset + 2;
+    if (payloadLen === 126) {
+      if (pos + 2 > buffer.length) break;
+      payloadLen = buffer.readUInt16BE(pos);
+      pos += 2;
+    } else if (payloadLen === 127) {
+      if (pos + 8 > buffer.length) break;
+      payloadLen = Number(buffer.readBigUInt64BE(pos));
+      pos += 8;
+    }
+    const maskLen = masked ? 4 : 0;
+    if (pos + maskLen + payloadLen > buffer.length) break;
+    const maskKey = masked ? buffer.subarray(pos, pos + 4) : null;
+    pos += maskLen;
+    const payload = Buffer.from(buffer.subarray(pos, pos + payloadLen));
+    if (maskKey) {
+      for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i % 4];
+    }
+    frames.push({ opcode, payload });
+    offset = pos + payloadLen;
+  }
+  return { frames, remaining: buffer.subarray(offset) };
+}
 
 const submitLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -181,6 +341,21 @@ if (backendEnabled) {
 const mirrorApp = express();
 mirrorApp.disable('x-powered-by');
 
+const isolationHeaders = { ...(manifest.isolationHeaders || {}) };
+if (opts.coopCoep) {
+  if (!isolationHeaders['cross-origin-opener-policy']) isolationHeaders['cross-origin-opener-policy'] = 'same-origin';
+  if (!isolationHeaders['cross-origin-embedder-policy']) isolationHeaders['cross-origin-embedder-policy'] = 'require-corp';
+  if (!isolationHeaders['cross-origin-resource-policy']) isolationHeaders['cross-origin-resource-policy'] = 'same-origin';
+}
+if (Object.keys(isolationHeaders).length > 0) {
+  mirrorApp.use((_req, res, next) => {
+    for (const [k, v] of Object.entries(isolationHeaders)) {
+      if (v) res.setHeader(k, v);
+    }
+    next();
+  });
+}
+
 function send404(res) {
   if (fs.existsSync(HTML_404_PATH)) {
     return res.status(404).type('text/html').sendFile(HTML_404_PATH);
@@ -207,9 +382,9 @@ mirrorApp.use((req, res, next) => {
   next();
 });
 
-// Offline API / GraphQL replay ONLY for explicitly recorded endpoints
+// Header-Aware Negotiated Variants & Offline API/GraphQL Replay (recorded paths only)
 if (apiMocks.length > 0) {
-  const recordedPaths = new Set(apiMocks.map(m => m.path));
+  const recordedPaths = new Set(apiMocks.map(m => m.pathname || m.path));
   mirrorApp.use((req, res, next) => {
     if (!recordedPaths.has(req.path)) return next();
     const method = req.method.toUpperCase();
@@ -217,14 +392,19 @@ if (apiMocks.length > 0) {
 
     const dispatchMock = (rawBody) => {
       const bodyHash = method === 'GET' ? '' : normalizeBodyHash(rawBody, req.get('content-type') || '');
-      const match =
-        apiMocks.find(m => m.method === method && m.pathWithQuery === pathWithQuery && m.bodyHash === bodyHash) ||
-        apiMocks.find(m => m.method === method && m.path === req.path && m.bodyHash === bodyHash) ||
-        apiMocks.find(m => m.method === method && m.path === req.path);
-      if (!match) return next();
-      res.status(match.status || 200);
-      applyMirroredHeaders(res, match.headers);
-      return res.send(match.responseBody);
+      let best = null;
+      let bestScore = -1;
+      for (const m of apiMocks) {
+        const s = scoreHeaderVariant(m, method, pathWithQuery, req.path, bodyHash, req.headers);
+        if (s > bestScore) {
+          bestScore = s;
+          best = m;
+        }
+      }
+      if (!best || bestScore <= 0) return next();
+      res.status(best.status || 200);
+      applyMirroredHeaders(res, best.headers);
+      return res.send(best.responseBody);
     };
 
     if (method === 'GET' || method === 'HEAD') return dispatchMock('');
@@ -232,6 +412,53 @@ if (apiMocks.length > 0) {
       if (err) return next(err);
       return dispatchMock(typeof req.body === 'string' ? req.body : '');
     });
+  });
+}
+
+// Offline SSE (text/event-stream) replay ONLY for explicitly recorded stream endpoints
+if (sseMocks.length > 0) {
+  const sseByPath = new Map();
+  for (const s of sseMocks) sseByPath.set(s.pathWithQuery, s);
+  mirrorApp.use((req, res, next) => {
+    if (req.method !== 'GET') return next();
+    const stream = sseByPath.get(req.originalUrl) || sseMocks.find(s => s.pathname === req.path);
+    if (!stream) return next();
+
+    res.status(200);
+    res.setHeader('Content-Type', stream.headers?.['content-type'] || 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const timers = new Set();
+    let closed = false;
+    req.on('close', () => {
+      closed = true;
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
+    });
+
+    const events = Array.isArray(stream.events) ? stream.events : [];
+    let prevT = 0;
+    let cumDelay = 0;
+    for (const ev of events) {
+      const delta = Math.max(0, Math.min(200, (ev.tMs || 0) - prevT));
+      prevT = ev.tMs || 0;
+      cumDelay += delta;
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        if (closed || res.writableEnded) return;
+        let frame = '';
+        if (ev.lastEventId) frame += `id: ${String(ev.lastEventId).replace(/[\r\n]/g, '')}\n`;
+        if (ev.type && ev.type !== 'message') frame += `event: ${String(ev.type).replace(/[\r\n]/g, '')}\n`;
+        for (const ln of String(ev.data ?? '').split(/\r?\n/)) {
+          frame += `data: ${ln}\n`;
+        }
+        frame += '\n';
+        res.write(frame);
+      }, cumDelay);
+      timers.add(timer);
+    }
   });
 }
 
@@ -274,13 +501,83 @@ for (const [routePath, meta] of Object.entries(manifest.specialOverrides || {}))
   });
 }
 
+// HTTP 206 Partial Content byte-range streaming & /_ext/ mirrored CDN headers
+mirrorApp.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const decodedPath = req._safeDecodedPath;
+  const safeRel = path.normalize(decodedPath).replace(/^(\.\.(\/|\\|$))+/, '').replace(/^[/\\]+/, '');
+  if (!safeRel) return next();
+  const fullTarget = path.resolve(FRONTEND_DIR, safeRel);
+  if (fullTarget !== FRONTEND_DIR && !fullTarget.startsWith(FRONTEND_DIR + path.sep)) {
+    return send404(res);
+  }
+  if (!fs.existsSync(fullTarget)) return next();
+  const st = fs.statSync(fullTarget);
+  if (!st.isFile()) return next();
+
+  const cdnHdrs = cdnHeadersByLocalPath.get(decodedPath);
+  const ext = path.extname(fullTarget).toLowerCase();
+  const mime = cdnHdrs?.['content-type'] || MIME_BY_EXT[ext] || 'application/octet-stream';
+  res.setHeader('Accept-Ranges', 'bytes');
+
+  const rangeHeader = req.headers.range;
+  if (!rangeHeader) {
+    if (cdnHdrs) applyMirroredHeaders(res, cdnHdrs);
+    return next();
+  }
+
+  const total = st.size;
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+  if (!m || (!m[1] && !m[2]) || total === 0) {
+    res.status(416);
+    res.setHeader('Content-Range', `bytes */${total}`);
+    return res.end();
+  }
+  let start;
+  let end;
+  if (!m[1]) {
+    const suffix = Number(m[2]);
+    start = Math.max(0, total - suffix);
+    end = total - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
+  }
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || start >= total) {
+    res.status(416);
+    res.setHeader('Content-Range', `bytes */${total}`);
+    return res.end();
+  }
+
+  res.status(206);
+  res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+  res.setHeader('Content-Length', String(end - start + 1));
+  res.setHeader('Content-Type', mime);
+  if (cdnHdrs) {
+    if (cdnHdrs['cache-control']) res.setHeader('Cache-Control', cdnHdrs['cache-control']);
+  }
+  if (req.method === 'HEAD') return res.end();
+  const stream = fs.createReadStream(fullTarget, { start, end });
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).end();
+    else res.destroy();
+  });
+  return stream.pipe(res);
+});
+
 mirrorApp.use(
   express.static(FRONTEND_DIR, {
     index: false,
     redirect: false,
     etag: false,
     dotfiles: 'ignore',
-    lastModified: true
+    lastModified: true,
+    setHeaders(res, filePath) {
+      res.setHeader('Accept-Ranges', 'bytes');
+      const rel = '/' + path.relative(FRONTEND_DIR, filePath).replace(/\\/g, '/');
+      const cdnHdrs = cdnHeadersByLocalPath.get(rel);
+      if (cdnHdrs) applyMirroredHeaders(res, cdnHdrs);
+    }
   })
 );
 
@@ -341,9 +638,98 @@ mirrorApp.use((err, _req, res, _next) => {
   return res.status(500).type('text/plain').send('Internal server error.');
 });
 
-mirrorApp.listen(opts.port, '127.0.0.1', () => {
+const mirrorServer = mirrorApp.listen(opts.port, '127.0.0.1', () => {
   console.log(`Strict verbatim mirror listening on http://127.0.0.1:${opts.port}`);
 });
+
+if (wsMocks.length > 0) {
+  mirrorServer.on('upgrade', (req, socket, head) => {
+    try {
+      const u = new URL(req.url || '/', `http://127.0.0.1:${opts.port}`);
+      const mock = wsMocks.find(w => w.pathWithQuery === u.pathname + u.search) ||
+        wsMocks.find(w => w.pathname === u.pathname);
+      const wsKey = String(req.headers['sec-websocket-key'] || '').trim();
+      if (!mock || !wsKey || isUnsafePath(u.pathname, u.pathname, u.pathname)) {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const accept = crypto.createHash('sha1').update(wsKey + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+      );
+
+      const inFrames = (mock.frames || []).filter(f => f.dir === 'in');
+      const initialFrames = inFrames.filter(f => (f.afterOutIndex ?? -1) < 0);
+      const reactiveFrames = inFrames.filter(f => (f.afterOutIndex ?? -1) >= 0);
+
+      const timers = new Set();
+      let closed = false;
+      const cleanUp = () => {
+        closed = true;
+        for (const t of timers) clearTimeout(t);
+        timers.clear();
+      };
+      socket.on('close', cleanUp);
+      socket.on('error', cleanUp);
+
+      let prevT = 0;
+      let cumDelay = 0;
+      for (const f of initialFrames) {
+        const delta = Math.max(0, Math.min(180, (f.tMs || 0) - prevT));
+        prevT = f.tMs || 0;
+        cumDelay += delta;
+        const payload = f.isBinary ? Buffer.from(f.payload, 'base64') : f.payload;
+        if (cumDelay <= 15) {
+          socket.write(buildWsFrame(payload, f.isBinary ? 0x2 : 0x1));
+          continue;
+        }
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          if (closed || socket.destroyed) return;
+          socket.write(buildWsFrame(payload, f.isBinary ? 0x2 : 0x1));
+        }, cumDelay);
+        timers.add(timer);
+      }
+
+      let outIdx = 0;
+      let recvBuf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+      const processIncoming = (chunk) => {
+        recvBuf = Buffer.concat([recvBuf, chunk]);
+        const parsed = parseWsFrames(recvBuf);
+        recvBuf = parsed.remaining;
+        for (const fr of parsed.frames) {
+          if (fr.opcode === 0x8) {
+            if (!socket.destroyed) socket.end(buildWsFrame(Buffer.alloc(0), 0x8));
+            cleanUp();
+            return;
+          }
+          if (fr.opcode === 0x9) {
+            if (!socket.destroyed) socket.write(buildWsFrame(fr.payload, 0xa));
+            continue;
+          }
+          if (fr.opcode === 0x1 || fr.opcode === 0x2) {
+            const matched = reactiveFrames.filter(f => f.afterOutIndex === outIdx);
+            for (const rf of matched) {
+              const payload = rf.isBinary ? Buffer.from(rf.payload, 'base64') : rf.payload;
+              if (!socket.destroyed) socket.write(buildWsFrame(payload, rf.isBinary ? 0x2 : 0x1));
+            }
+            outIdx++;
+          }
+        }
+      };
+
+      if (recvBuf.length > 0) processIncoming(Buffer.alloc(0));
+      socket.on('data', processIncoming);
+    } catch {
+      socket.destroy();
+    }
+  });
+}
 
 // ============================================================================
 // PORT 3001: Isolated SQLite API + Admin Console (127.0.0.1 only)

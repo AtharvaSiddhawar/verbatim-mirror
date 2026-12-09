@@ -41,10 +41,12 @@ jobs:
           set -e
           node --check scripts/detect_and_mirror.mjs
           node --check scripts/export_editable.mjs
+          node --check scripts/rea_bridge.mjs
+          node --check scripts/synthesize_backend.mjs
           node --check scripts/server_template.mjs
           node --check scripts/verify_parity.mjs
           node --check scripts/security_audit.mjs
           node --check scripts/test_skill.mjs
 
-      - name: Run verbatim-mirror v3 self-test suite
+      - name: Run verbatim-mirror v5 self-test suite
         run: node scripts/test_skill.mjs
